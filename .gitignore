@@ -1,0 +1,29 @@
+# secrets and credentials
+.env
+.env.*
+*.env
+secrets/
+**/.secrets/
+**/*.session
+**/*.session-journal
+
+# runtime and local state
+state/
+logs/
+**/tg_outbox/
+**/__pycache__/
+*.py[cod]
+pyenv/
+venv/
+.venv/
+whisper-models/
+*.log
+
+# backups and local scans
+*.bak
+*.bak-*
+*.orig
+
+# os
+.DS_Store
+Thumbs.db
