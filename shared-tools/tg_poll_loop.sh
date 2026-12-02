@@ -1,6 +1,8 @@
 #!/bin/bash
 # Обход чатов без ИИ: каждые 15 минут (границы :00 :15 :30 :45), только пн-пт с 9:00 до 20:00 МСК (последний цикл 19:45).
 # Один цикл = tg_poll.py once: проверка Ники, Варвара, Сони, Зои, Веры и чатов без хозяина, один POST на webhook при новом.
+# Почта <PERSON>: после обхода чатов в том же цикле tg_mail_poll.py once (state/cursors/mail-zhanna.json).
+# Комментарии Rushes: после почты в том же цикле tg_rushes_poll.py once (ссылки state/rushes_links.json, курсор state/cursors/rushes.json). Ошибка Rushes не мешает чатам и почте.
 # Секреты читает tg_poll.py из /workspace/shared-data/secrets, здесь их нет. Лог logs/poll_loop.log (счетчики, без текстов).
 # Запуск: nohup setsid ./tg_poll_loop.sh >/dev/null 2>&1 &   Двойной запуск блокирует flock. Перезапускает tg_watchdog.sh.
 cd "$(dirname "$0")" || exit 1
@@ -9,12 +11,23 @@ exec 9>state/tg_poll_loop.lock
 flock -n 9 || { echo "poll loop already running"; exit 0; }
 PY=./pyenv/bin/python; [ -x "$PY" ] || PY=python3
 echo "$(date '+%F %T') poll loop start pid $$" >> logs/poll_loop.log
+date +%s > state/poll_loop.heartbeat   # сразу при старте, чтобы сторож не принял только что поднятый цикл за зависший
 while true; do
-  now=$(date +%s); next=$(( (now / 900 + 1) * 900 )); sleep $(( next - now ))
+  # ВМ бокса замораживается снапшотом, когда нет активности (02.12.2026: дыра 15:02-17:09). Длинный sleep тогда просыпается с опозданием на все время заморозки.
+  # Поэтому ждем границу по настенным часам короткими шагами по 15 сек: после разморозки цикл стартует в течение ~15 сек, курсоры подберут все пропущенное.
+  now=$(date +%s); next=$(( (now / 900 + 1) * 900 ))
+  while [ "$(date +%s)" -lt "$next" ]; do sleep 15 9>&-; done
+  late=$(( $(date +%s) - next ))
+  [ "$late" -gt 120 ] && echo "$(date '+%F %T') WAKE-LATE: цикл ${late} сек позже границы (ВМ была заморожена), выполняю сразу, сообщения подберутся курсорами" >> logs/poll_loop.log
+  date +%s > state/poll_loop.heartbeat   # метка жизни цикла (health: свежесть файла, в рабочие часы не старше 20 мин)
   # расшифровка голосовых (локально, бесплатно) перед обходом, каждый цикл, нужна и вечером для сводки 21:00. Нет новых голосовых - выход за долю секунды
-  timeout 330 "$PY" tg_voice.py once --budget 240 >/dev/null 2>>logs/voice.log || echo "$(date '+%F %T') voice rc=$?" >> logs/poll_loop.log
+  timeout 330 "$PY" tg_voice.py once --budget 240 --max-audio 600 >/dev/null 2>>logs/voice.log || echo "$(date '+%F %T') voice rc=$?" >> logs/poll_loop.log
   dow=$(TZ=Europe/Moscow date +%u); hh=$(TZ=Europe/Moscow date +%H); hh=$((10#$hh))
   if [ "$dow" -le 5 ] && [ "$hh" -ge 9 ] && [ "$hh" -lt 20 ]; then
     timeout 120 "$PY" tg_poll.py once >/dev/null 2>>logs/poll_loop.log || echo "$(date '+%F %T') poll rc=$?" >> logs/poll_loop.log
+    # почта <PERSON> (<EMAIL>): бесплатная проверка без ИИ, новое письмо = POST на webhook Ники, нет нового - тишина. Ошибка почты не мешает обходу чатов
+    timeout 120 "$PY" tg_mail_poll.py once >/dev/null 2>>logs/poll_loop.log || echo "$(date '+%F %T') mail rc=$?" >> logs/poll_loop.log
+    # комментарии Rushes по публичным share-ссылкам (без логина, без ИИ): новое = POST на webhook Ники, нет нового - тишина. Ошибка Rushes не мешает чатам и почте
+    timeout 120 "$PY" tg_rushes_poll.py once >/dev/null 2>>logs/poll_loop.log || echo "$(date '+%F %T') rushes rc=$?" >> logs/poll_loop.log
   fi
 done

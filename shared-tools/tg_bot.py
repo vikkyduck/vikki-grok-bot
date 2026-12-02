@@ -361,8 +361,30 @@ def cmd_health(a):
           f"последний опрос={msk(lp) or 'никогда'} ({age if age is not None else '-'} с назад) последний апдейт={msk(lu) or 'пока не было'} "
           f"чатов={nc} сообщений={nm} апдейтов всего={meta_get(c,'updates_total',0)}")
     if meta_get(c, "last_error") and int(meta_get(c, "last_error_ts", 0) or 0) > now - 3600: print("последняя ошибка:", meta_get(c, "last_error"))
+    _print_poll_alert()
     if not ok: print("Если НЕ ЗАПУЩЕН или опрос старый: сообщи Клео (старт: ./tg_bot_run.sh start)")
     sys.exit(0 if ok else 2)
+
+def _print_poll_alert():
+    """Статус сигнала tg_poll.py (state/poll_alert.json). Не влияет на код выхода health и не будит агентов."""
+    path = os.path.join(STATE, "poll_alert.json")
+    try:
+        data = json.load(open(path, encoding="utf-8"))
+    except (OSError, ValueError):
+        print("poll_alert: нет")
+        return
+    alerts = []
+    for hook, rec in (data.get("hooks") or {}).items():
+        if not isinstance(rec, dict):
+            continue
+        n = int(rec.get("count") or 0)
+        if n >= 3 or rec.get("alert"):
+            alerts.append(f"hook={hook} fail={n} code={rec.get('code','?')} since={rec.get('since_msk','?')}")
+    if alerts:
+        for a in alerts:
+            print("ALERT: poll", a)
+    else:
+        print("poll_alert: нет")
 
 # ---------------- allowlist and triage (read-only, no getUpdates) ----------------
 ALLOWLIST_PATH = os.environ.get("TG_BOT_ALLOWLIST") or os.path.join(STATE, "tg_allowlist.json")

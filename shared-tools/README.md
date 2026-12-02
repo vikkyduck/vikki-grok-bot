@@ -1,5 +1,5 @@
 Shared tools for Vika's bot team. See SKILL_TEXT.md (usage). Layout:
- yandex_mail.py, yandex_calendar.py, tg.py, tg_bot.py, tg_bot_run.sh, common.py, health_check.sh, setup.sh
+ yandex_mail.py, yandex_calendar.py, tg.py, tg_bot.py, tg_bot_run.sh, tg_poll.py, tg_mail_poll.py, tg_rushes_poll.py, common.py, health_check.sh, setup.sh
  state/ (drafts, locks)  logs/ (jsonl audit of drafts, sends, calendar writes)  pyenv/ (venv, recreate with setup.sh)
 
 Secrets (NOT in this folder; never print them):
@@ -34,8 +34,16 @@ Telegram, чтение через бота @eva_reader_bot (tg_bot.py: чтен�
   Рабочие часы: check и triage пн-пт 9-19 МСК, digest пн-пт 7-22 МСК. Сб-вс всегда NONE (решение Вики 02.12). --force обходит окно, только ручной запуск Клео.
   Карта чатов: state/tg_allowlist.json (или env TG_BOT_ALLOWLIST). Образец карты без id: tg_chat_allowlist.example.json в этой папке. Рабочий файл с настоящими id держите в state/tg_allowlist.json и в git не кладите.
   Пометка ВИДИТ: в notes карты показывает, кто еще читает чат (заказчик и другие). Подробности для ботов в SKILL_TEXT.md.
-  Отправка. Личные чаты: mode=business_private, сообщение уходит от имени Вики через business-подключение. Группы (id с минусом): mode=bot_group, обычный sendMessage без business_connection_id, в группе сообщение подписано ботом @eva_reader_bot, НЕ Викой (перед отправкой getChat + getChatMember: бот состоит в группе и может писать). Канал не поддерживается. правило - сообщения уходят только после явного да Вики на точный текст и чат, один раз; агент не может дать согласие за Вику.
+  Отправка. Личные чаты: mode=business_private, сообщение уходит от имени Вики через business-подключение. Группы (id с минусом): с 02.12 14:25 по решению Вики сообщения в группы уходят ОТ ЕЕ АККАУНТА через Telegram Web в общем браузере (web.telegram.org, залогинен как Виктория Уткина). Отправляет Клео, а по чатам КАМ с 02.12 15:00 сама Ника (решение Вики): черновик через send-draft, после дословного да Вики текст вставляется в нужную группу в Telegram Web, время фиксируется. Чаты КАМ и почту <PERSON> мониторит Ника, Клео их не разбирает. send-approved для групп (mode=bot_group, от имени @eva_reader_bot) больше не используется, только если Вика отдельно попросит отправить от бота. Канал не поддерживается. правило - сообщения уходят только после явного да Вики на точный текст и чат, один раз; агент не может дать согласие за Вику.
     send-draft --chat <id|@username> --text-file <путь> --by <ИмяБота> : пишет state/tg_outbox/<draft_id>.json (status=pending, mode, sha256 и sha256_full по режиму+чату+тексту), НИЧЕГО не шлет, печатает draft_id, чат, точный текст и строку "ОТ ИМЕНИ ВИКИ" или "ОТ ИМЕНИ БОТА @eva_reader_bot". Его запускают боты.
     send-approved --draft <id> --approval "<цитата да Вики>" [--dry-run] : шлет sendMessage, только если status=pending и sha256 совпал; пишет message_id и sent_at, строку в logs/tg_sent.log (без токена); второй раз тот же черновик не уйдет. Его запускает ТОЛЬКО Клео после "да" Вики в чате Клео.
     bizconn : статус business-подключения (enabled, can_reply, права).
   Голосовые: tg_voice.py once (voice, video_note, audio) - getFile, локальная расшифровка faster-whisper medium (CPU, int8, ru, модель в /workspace/shared-data/whisper-models), текст в таблицу transcripts и в messages.text как "[голосовое 0:42] текст", аудио удаляется сразу. Шаг в tg_poll_loop.sh перед обходом (каждые 15 минут, в т.ч. вечером) и перед digest. Скорость: около 0.2 сек на секунду аудио (минута голосового - около 13 сек). Лог logs/voice.log без текстов. Чужие голосовые из личных чатов остаются в базе и в выводе так же, как обычный текст этих чатов.
+
+Обход без ИИ, tg_poll_loop.sh (каждые 15 минут, пн-пт 9:00-20:00 МСК, последний цикл 19:45):
+  Один цикл: голосовые, затем tg_poll.py (чаты), tg_mail_poll.py (письма <PERSON>), tg_rushes_poll.py (комментарии Rushes).
+  Новое в чатах, письмах <PERSON> или комментариях Rushes = POST на webhook. Нет нового - тишина. Ошибка почты или Rushes не мешает остальным шагам.
+  Лог logs/poll_loop.log (счетчики, без текстов и секретов). Курсоры в state/cursors/, сдвигаются только после ответа 2xx.
+  Rushes: публичные share-ссылки из state/rushes_links.json, без логина и без rushes.env. Курсор state/cursors/rushes.json (id комментариев).
+  Добавить видео: одна строка в массив rushes_links.json, например {"title": "Название ролика", "url": "https://rushes.su/s/ТОКЕН"}.
+  Первая проверка новой ссылки только запоминает уже существующие комментарии и не будит. Ручной прогон: ./pyenv/bin/python tg_rushes_poll.py once [--dry-run] [--force].

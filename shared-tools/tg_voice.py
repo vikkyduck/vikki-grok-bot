@@ -11,7 +11,7 @@ import tg_bot as T
 MODEL_DIR = os.environ.get("TG_WHISPER_DIR", "/workspace/shared-data/whisper-models")
 TMP = os.path.join(T.STATE, "voice_tmp"); LOCKF = os.path.join(T.STATE, "tg_voice.lock"); VLOG = os.path.join(T.LOGS, "voice.log")
 LABEL = {"voice": "голосовое", "video_note": "кружок", "audio": "аудио"}
-MAX_TRIES = 3
+MAX_TRIES = 2
 
 def log(msg):
     os.makedirs(T.LOGS, exist_ok=True)
@@ -22,7 +22,8 @@ def dur_fmt(sec): return f"{int(sec)//60}:{int(sec)%60:02d}"
 def pending(c, only_chat=None, max_audio=900):
     q = ("SELECT m.chat_id, m.message_id, m.media_type, m.media_json, m.text, COALESCE(t.attempts,0) att FROM messages m "
          "LEFT JOIN transcripts t ON t.chat_id=m.chat_id AND t.message_id=m.message_id "
-         "WHERE m.media_type IN ('voice','video_note','audio') AND m.deleted=0 AND (t.status IS NULL OR (t.status='failed' AND t.attempts<?)) ")
+         "WHERE m.media_type IN ('voice','video_note','audio') AND m.deleted=0 "
+         "AND (t.status IS NULL OR (t.status IN ('failed','running') AND t.attempts<?)) ")
     args = [MAX_TRIES]
     if only_chat is not None: q += "AND m.chat_id=? "; args.append(int(only_chat))
     q += "ORDER BY m.ts"
@@ -32,6 +33,17 @@ def pending(c, only_chat=None, max_audio=900):
         if not meta.get("file_id"): continue
         out.append((r, meta))
     return out
+
+
+def sweep_killed(c):
+    """Если процесс убили (timeout цикла) на уже начатой попытке, строка остается status=running.
+    После MAX_TRIES неудачных попыток помечаем skipped_killed и больше не берем."""
+    rows = c.execute("SELECT chat_id, message_id, attempts FROM transcripts WHERE status='running' AND attempts>=?", (MAX_TRIES,)).fetchall()
+    for r in rows:
+        c.execute("UPDATE transcripts SET status='skipped_killed', updated=? WHERE chat_id=? AND message_id=?",
+                  (int(time.time()), r["chat_id"], r["message_id"]))
+        log(f"skip chat={r['chat_id']} msg={r['message_id']} after {r['attempts']} killed/failed attempts")
+    if rows: c.commit()
 
 def set_tr(c, r, status, **kw):
     now = int(time.time())
@@ -46,7 +58,9 @@ def run(a):
     lk = open(LOCKF, "w")
     try: fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError: print("voice worker already running"); return
-    c = T.open_db(); items = pending(c, a.chat, a.max_audio)
+    c = T.open_db()
+    sweep_killed(c)
+    items = pending(c, a.chat, a.max_audio)
     if not items: return
     if a.dry_run:
         for r, m in items: print(f"would transcribe chat={r['chat_id']} msg={r['message_id']} {r['media_type']} {m.get('duration')}s")
@@ -59,6 +73,8 @@ def run(a):
         dur = int(meta.get("duration") or 0); att = r["att"] + 1
         if dur > a.max_audio:
             set_tr(c, r, "skipped_long", duration=dur, attempts=att); c.commit(); continue
+        # помечаем попытку до скачивания и расшифровки: если timeout убьет процесс, попытка не потеряется
+        set_tr(c, r, "running", duration=dur, attempts=att); c.commit()
         path = os.path.join(TMP, f"{r['chat_id']}_{r['message_id']}.bin")
         try:
             t0 = time.time()
