@@ -875,6 +875,7 @@ def main():
     x = sp.add_parser("send-draft"); x.add_argument("--chat", required=True); x.add_argument("--text-file", required=True); x.add_argument("--by", required=True)
     x = sp.add_parser("send-approved", help="ТОЛЬКО КЛЕО после явного да Вики"); x.add_argument("--draft", required=True); x.add_argument("--approval", required=True); x.add_argument("--dry-run", action="store_true")
     a = p.parse_args()
+    if getattr(a, "bot", None) in ("Варя", "варя", "varya", "Varya"): a.bot = "Варвар"  # переименование 02.12.2026: старое имя в --bot принимаем как алиас
     {"bizconn": lambda a: cmd_bizconn(a), "send-draft": lambda a: cmd_send_draft(a), "send-approved": lambda a: cmd_send_approved(a), "collect": lambda a: collector(), "chats": cmd_chats, "read": cmd_read, "search": cmd_search, "health": cmd_health,
      "allowlist": cmd_allowlist, "unowned": cmd_unowned, "triage": cmd_triage, "check": cmd_check, "digest": cmd_digest}[a.cmd](a)
 if __name__ == "__main__": main()

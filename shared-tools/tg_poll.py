@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """tg_poll.py - один цикл обхода чатов без ИИ. Вызывается из tg_poll_loop.sh каждые 15 минут пн-пт 9:00-20:00 МСК.
-Только читает базу сборщика (getUpdates не вызывает, в Telegram ничего не пишет). Собирает новое по чатам Ники, Вари, Сони, Зои, Веры
+Только читает базу сборщика (getUpdates не вызывает, в Telegram ничего не пишет). Собирает новое по чатам Ники, Варвара, Сони, Зои, Веры
 и по чатам без хозяина (без двойного учета: у чата с хозяином учет только у хозяина). Нового нет - тишина.
 Есть новое - один POST JSON на URL из /workspace/shared-data/secrets/tg_webhook.url с Bearer-секретом из tg_webhook.secret.
 Секрет и URL читаются из файлов внутри скрипта, нигде не печатаются и не логируются. Лог: logs/poll_loop.log, только счетчики, без текстов.
@@ -17,7 +17,7 @@ import tg_bot as T
 
 SECRETS = os.environ.get("TG_SECRETS_DIR", "/workspace/shared-data/secrets")
 POLL_LOG = os.path.join(T.LOGS, "poll_loop.log")
-BOTS = ["Ника", "Варя", "Соня", "Зоя", "Вера"]
+BOTS = ["Ника", "Варвар", "Соня", "Зоя", "Вера"]
 UNOWNED = "без хозяина"
 MAX_BODY = 20000
 TEXT_CAP = 300
