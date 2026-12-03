@@ -1,9 +1,10 @@
 #!/bin/bash
 # Обход чатов без ИИ: каждые 15 минут (границы :00 :15 :30 :45), только пн-пт с 9:00 до 20:00 МСК (последний цикл 19:45).
 # Один цикл = tg_poll.py once: проверка Ники, Варвара, Сони, Зои, Веры и чатов без хозяина, один POST на webhook при новом.
-# Почта <PERSON>: после обхода чатов в том же цикле tg_mail_poll.py once (state/cursors/mail-zhanna.json).
+# Почта <PERSON>: после обхода чатов в том же цикле tg_mail_poll.py once (state/cursors/mail-watch.json).
 # Комментарии Rushes: после почты в том же цикле tg_rushes_poll.py once (ссылки state/rushes_links.json, курсор state/cursors/rushes.json). Ошибка Rushes не мешает чатам и почте.
 # Секреты читает tg_poll.py из /workspace/shared-data/secrets, здесь их нет. Лог logs/poll_loop.log (счетчики, без текстов).
+# Встречи КАМ: kam_meetings.py once в 20:00-22:59 МСК пн-пт (раз в день, state/kam_meetings_state.json).
 # Запуск: nohup setsid ./tg_poll_loop.sh >/dev/null 2>&1 &   Двойной запуск блокирует flock. Перезапускает tg_watchdog.sh.
 cd "$(dirname "$0")" || exit 1
 mkdir -p logs state
@@ -29,5 +30,10 @@ while true; do
     timeout 120 "$PY" tg_mail_poll.py once >/dev/null 2>>logs/poll_loop.log || echo "$(date '+%F %T') mail rc=$?" >> logs/poll_loop.log
     # комментарии Rushes по публичным share-ссылкам (без логина, без ИИ): новое = POST на webhook Ники, нет нового - тишина. Ошибка Rushes не мешает чатам и почте
     timeout 120 "$PY" tg_rushes_poll.py once >/dev/null 2>>logs/poll_loop.log || echo "$(date '+%F %T') rushes rc=$?" >> logs/poll_loop.log
+  fi
+  # встречи КАМ на завтра (в пятницу - на понедельник): бесплатный скрипт без ИИ, один раз в день с 20:00 МСК, догоняющий каждые 15 минут до 23:00, если бокс проснулся позже.
+  # Повторы за одну дату гасит state/kam_meetings_state.json (SKIP за долю секунды). Нет КАМ-встреч - тишина. Ошибка не мешает остальному.
+  if [ "$dow" -le 5 ] && [ "$hh" -ge 20 ] && [ "$hh" -lt 23 ]; then
+    timeout 120 "$PY" kam_meetings.py once >/dev/null 2>>logs/poll_loop.log || echo "$(date '+%F %T') kam_meetings rc=$?" >> logs/poll_loop.log
   fi
 done

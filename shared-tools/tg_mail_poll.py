@@ -3,7 +3,7 @@
 Вызывается из tg_poll_loop.sh в те же часы, что и обход чатов (пн-пт 9-20 МСК, каждые 15 минут).
 Читает INBOX через yandex_mail.py list --sender (письма не помечаются прочитанными). Новых писем нет - тишина.
 Есть новое - один POST на тот же webhook Ники (формат как у tg_poll.py: hits.Ника), Bearer-секрет читает tg_poll.post.
-Курсор: state/cursors/mail-zhanna.json (последний виденный uid), сдвигается только после ответа 2xx.
+Курсор: state/cursors/mail-watch.json (последний виденный uid), сдвигается только после ответа 2xx.
 Первый запуск только запоминает текущий последний uid и не будит (старые письма не считаются новыми).
 В POST уходят только отправитель, время, тема (до 300 символов), uid. Текст письма не передается: читать `yandex_mail.py read UID`.
 Лог logs/poll_loop.log: только счетчики, без тем и адресов. Секреты не печатаются.
@@ -20,7 +20,7 @@ import tg_poll as P
 
 SENDER = os.environ.get("MAIL_WATCH_SENDER", "<EMAIL>")
 BOT = "Ника"
-CURSOR = "mail-zhanna"
+CURSOR = "mail-watch"
 PY = os.path.join(BASE, "pyenv", "bin", "python")
 if not os.access(PY, os.X_OK): PY = sys.executable
 
