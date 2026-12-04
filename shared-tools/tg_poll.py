@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """tg_poll.py - один цикл обхода чатов без ИИ. Вызывается из tg_poll_loop.sh каждые 15 минут пн-пт 9:00-20:00 МСК.
-Только читает базу сборщика (getUpdates не вызывает, в Telegram ничего не пишет). Собирает новое по чатам Ники, Варвара, Сони, Зои, Веры
-и по чатам без хозяина (без двойного учета: у чата с хозяином учет только у хозяина). Нового нет - тишина.
-Есть новое - один POST JSON на URL из /workspace/shared-data/secrets/tg_webhook.url с Bearer-секретом из tg_webhook.secret.
+Только читает базу сборщика (getUpdates не вызывает, в Telegram ничего не пишет). Обходит чаты всех ботов из allowlist
+и чаты без хозяина (без двойного учета: у чата с хозяином учет только у хозяина). Нового нет - тишина.
+Есть новое - POST JSON на webhook. Курсор poll-* НЕ сдвигается от ответа 2xx.
+Его сдвигает check (по показанным строкам) или явный ack после разбора. Пока курсор стоит, сигнал повторяется.
 Секрет и URL читаются из файлов внутри скрипта, нигде не печатаются и не логируются. Лог: logs/poll_loop.log, только счетчики, без текстов.
-Курсоры (state/cursors/) сдвигаются только после ответа 2xx. Правило пробуждения: хотя бы одно входящее сообщение (не от Вики).
-Сообщения только от Вики остаются в очереди и уходят вместе со следующим входящим как контекст.
-Использование: tg_poll.py once [--force] [--test] [--per-bot N] [--no-commit] [--dry-run]"""
+Использование: tg_poll.py once [--force] [--test] [--per-bot N] [--dry-run]
+              tg_poll.py ack --bot ИМЯ --rowid N"""
 import argparse, fcntl, json, os, re, sys, time, urllib.request, urllib.error
 from datetime import datetime
 from types import SimpleNamespace
@@ -17,7 +17,7 @@ import tg_bot as T
 
 SECRETS = os.environ.get("TG_SECRETS_DIR", "/workspace/shared-data/secrets")
 POLL_LOG = os.path.join(T.LOGS, "poll_loop.log")
-BOTS = ["Ника", "Варвар", "Соня", "Зоя", "Вера"]
+BOTS_FALLBACK = ["Ника", "Варвар", "Соня", "Зоя", "Вера"]  # только если в allowlist нет ключа bots
 UNOWNED = "без хозяина"
 MAX_BODY = 20000
 TEXT_CAP = 300
@@ -26,6 +26,31 @@ def log(msg):
     os.makedirs(T.LOGS, exist_ok=True)
     with open(POLL_LOG, "a", encoding="utf-8") as f:
         f.write(f"{T.now_msk():%F %T} {msg}\n")
+
+def bots_to_poll(allow):
+    bots = allow.get("bots") if isinstance(allow, dict) else None
+    if isinstance(bots, dict) and bots:
+        return list(bots.keys())
+    return list(BOTS_FALLBACK)
+
+def poll_cursor_name(bot):
+    if bot in (UNOWNED, "unowned", "triage"):
+        return "poll-triage"
+    return "poll-" + bot
+
+def poll_rowid(bot):
+    """Poll cursor. First run copies the old check-* cursor so the whole history is not replayed."""
+    name = poll_cursor_name(bot)
+    cur = T.cursor_get(name)
+    if cur.get("rowid") not in (None, ""):
+        return int(cur["rowid"])
+    if bot != UNOWNED:
+        old = T.cursor_get("check-" + bot)
+        if old.get("rowid") not in (None, ""):
+            seeded = int(old["rowid"])
+            T.cursor_set(name, {"rowid": seeded, "seeded_from": "check-" + bot, "checked_msk": T.msk(int(time.time()))})
+            return seeded
+    return 0
 
 def collect(c):
     allow = T.load_allowlist()
@@ -41,18 +66,16 @@ def collect(c):
         if not ids: return []
         q = f"SELECT rowid AS rid, * FROM messages WHERE rowid>? AND rowid<=? AND chat_id IN ({','.join('?'*len(ids))}) ORDER BY rowid"
         return c.execute(q, [last, maxrow] + list(ids)).fetchall()
-    for bot in BOTS:
+    for bot in bots_to_poll(allow):
         if bot not in (allow.get("bots") or {}): continue
         specs, notes = T._entry_chats(allow["bots"][bot])
         matched, _missing = T.resolve_specs(chats, specs)
         ids = [r["id"] for r in matched]
-        cname = "check-" + bot
-        last = int(T.cursor_get(cname).get("rowid", 0))
-        groups[bot] = {"rows": fetch(ids, last), "cursor": cname, "notes": notes, "maxrow": maxrow}
+        cname = poll_cursor_name(bot)
+        groups[bot] = {"rows": fetch(ids, poll_rowid(bot)), "cursor": cname, "notes": notes, "maxrow": maxrow}
     free_ids = [r["id"] for r in chats if r["id"] not in owned]
-    cname = "poll-triage"
-    last = int(T.cursor_get(cname).get("rowid", 0))
-    groups[UNOWNED] = {"rows": fetch(free_ids, last), "cursor": cname, "notes": {}, "maxrow": maxrow}
+    cname = poll_cursor_name(UNOWNED)
+    groups[UNOWNED] = {"rows": fetch(free_ids, poll_rowid(UNOWNED)), "cursor": cname, "notes": {}, "maxrow": maxrow}
     return groups, cmap, own, ure, mre, private
 
 def record(r, g, cmap, own, ure, mre, private):
@@ -176,7 +199,40 @@ def alert_note(res):
         hooks[hook] = rec
         if n >= ALERT_AFTER:
             log(f"ALERT hook={hook} fail={n} code={code} since={rec['since_msk']}")
+            if n == ALERT_AFTER:
+                T.notify_owner(
+                    "poll-" + hook,
+                    f"Сигнал рутинам не доставляется ({hook}), уже {n} раза подряд. Курсор не сдвинут, после восстановления сообщения уйдут снова.",
+                )
     alert_save(data)
+
+PENDING = "poll_pending.json"
+
+def pending_path():
+    return os.path.join(T.STATE, PENDING)
+
+def pending_load():
+    return T._read_json(pending_path(), {})
+
+def pending_save(data):
+    T._write_json_atomic(pending_path(), data)
+
+def commit_ack(bot, rowid):
+    """Move the poll cursor only up to a rowid that was actually delivered. Does not skip ahead."""
+    name = poll_cursor_name(bot)
+    target = int(rowid)
+    cur = int(T.cursor_get(name).get("rowid") or 0)
+    pending = pending_load()
+    delivered = int((pending.get(bot) or {}).get("rowid") or 0)
+    if target <= cur:
+        return True, f"OK: уже подтверждено до {cur}"
+    if not delivered or target > delivered:
+        return False, f"REFUSED: подтверждать можно только до доставленного rowid {delivered or 0}"
+    T.cursor_forward(name, target)
+    if target >= delivered:
+        pending.pop(bot, None)
+        pending_save(pending)
+    return True, f"OK: курсор {bot} = {target}"
 
 def once(a):
     os.makedirs(T.STATE, exist_ok=True)
@@ -208,6 +264,8 @@ def once(a):
     done = {k: 0 for k in plan}      # сколько частей бота реально ушло 2xx
     res = {}                         # hook -> последний (status, info)
     failed = set()                   # hook, на котором была ошибка: дальше части ему не шлем в этом цикле
+    delivered = {}                   # bot -> последний rowid, который реально ушёл 2xx в этом цикле
+    pend = pending_load()
     rounds = max(len(p["chunks"]) for p in plan.values())
     for rnd in range(rounds):
         # свои webhook: Ника и Варвар (решения Вики 02.12.2026), остальные - общим tg_webhook
@@ -218,7 +276,21 @@ def once(a):
         if gen: batches.append(("tg_webhook", gen))
         for hook, names in batches:
             if hook in failed: continue
-            body = {"ts": ts, "hits": {n: plan[n]["chunks"][rnd] for n in names}, "counts": {n: plan[n]["count"] for n in names}}
+            hits = {n: plan[n]["chunks"][rnd] for n in names}
+            body = {"ts": ts, "hits": hits, "counts": {n: plan[n]["count"] for n in names}}
+            ack = {}
+            retry = {}
+            for n in names:
+                rid = plan[n]["last_rids"][rnd]
+                ack[n] = {"rowid": rid, "cmd": f"tg_poll.py ack --bot {n} --rowid {rid}"}
+                cur = int(T.cursor_get(poll_cursor_name(n)).get("rowid") or 0)
+                prev = int((pend.get(n) or {}).get("rowid") or 0)
+                if prev > cur:
+                    retry[n] = True
+            body["ack"] = ack
+            body["ack_note"] = "Курсор не сдвинут, пока разбор не закрыт (check по показанным строкам или ack). Повтор значит, что прошлый разбор не закрыт: не дублируй черновики."
+            if retry:
+                body["retry"] = retry
             tot = max(len(plan[n]["chunks"]) for n in names)
             if tot > 1 or any(plan[n]["carried"] for n in names):
                 body["part"] = f"{rnd + 1}/{tot}"
@@ -228,27 +300,40 @@ def once(a):
             st, inf = post(body, hook)
             res[hook] = (st, inf)
             if _is2xx(st):
-                for n in names: done[n] = rnd + 1
+                for n in names:
+                    done[n] = rnd + 1
+                    delivered[n] = plan[n]["last_rids"][rnd]
             else:
                 failed.add(hook)
         if rnd + 1 < rounds: time.sleep(1)
-    if not a.no_commit:
-        for name, p in plan.items():
-            d = done[name]
-            if d == 0: continue
-            if d == len(p["chunks"]) and not p["carried"]: T.cursor_forward(p["cursor"], p["maxrow"])
-            else: T.cursor_forward(p["cursor"], p["last_rids"][d - 1])
+    # 2xx только значит, что сигнал принят. Курсор poll-* двигает check или ack, не этот цикл.
+    if delivered and not a.dry_run:
+        for name, rid in delivered.items():
+            prev = pend.get(name) or {}
+            pend[name] = {"rowid": int(rid), "at": ts, "attempts": int(prev.get("attempts") or 0) + 1}
+        pending_save(pend)
     ok = not failed
     alert_note(res)
     posts = " ".join(f"{h}={(v[0] if v[0] is not None else v[1])}" for h, v in res.items())
-    log(f"cycle: HIT {summary} post={posts} " + ("committed" if ok and not a.no_commit else ("not committed (no-commit)" if ok else "NOT committed fully, retry next cycle")) + (" test" if a.test else ""))
+    log(f"cycle: HIT {summary} post={posts} " + ("сигнал принят, курсор ждёт check или ack" if ok else "NOT delivered fully, retry next cycle") + (" test" if a.test else ""))
     print(f"{'OK' if ok else 'FAIL'}: {summary} post={posts}")
     return 0 if ok else 3
+
+def cmd_ack(a):
+    bot = a.bot
+    if bot in ("Варя", "варя", "varya", "Varya"):
+        bot = "Варвар"
+    ok, msg = commit_ack(bot, a.rowid)
+    print(msg)
+    return 0 if ok else 2
 
 def main():
     p = argparse.ArgumentParser(description=__doc__); sp = p.add_subparsers(dest="cmd", required=True)
     x = sp.add_parser("once"); x.add_argument("--force", action="store_true"); x.add_argument("--test", action="store_true")
     x.add_argument("--per-bot", type=int, default=0, help="только для тестов: ограничить число последних сообщений на бота (0 = без ограничения)"); x.add_argument("--no-commit", action="store_true"); x.add_argument("--dry-run", action="store_true")
+    x = sp.add_parser("ack"); x.add_argument("--bot", required=True); x.add_argument("--rowid", required=True, type=int)
     a = p.parse_args()
+    if a.cmd == "ack":
+        sys.exit(cmd_ack(a))
     sys.exit(once(a))
 if __name__ == "__main__": main()

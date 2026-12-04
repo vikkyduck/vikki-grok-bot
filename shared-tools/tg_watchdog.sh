@@ -7,8 +7,13 @@
 # Лог в logs/watchdog.log. Двойной сторож блокирует flock на state/tg_watchdog.lock.
 cd "$(dirname "$0")" || exit 1
 mkdir -p logs state
+PY=./pyenv/bin/python; [ -x "$PY" ] || PY=python3
 exec 8>state/tg_watchdog.lock
 flock -n 8 || { echo "watchdog already running"; exit 0; }
+
+alert_owner() {
+  "$PY" tg_bot.py alert-owner --reason "$1" --detail "$2" >> logs/watchdog.log 2>&1 || true
+}
 
 work_hours() {
   local dow hh
@@ -47,13 +52,16 @@ stop_poll_loop() {
 }
 
 while true; do
+  ./tg_pull_code.sh >> logs/pull_code.log 2>&1 || true
   if ! ./tg_bot_run.sh status 2>/dev/null | grep -q '^OK'; then
     echo "$(date '+%F %T') restart collector" >> logs/watchdog.log
     ./tg_bot_run.sh start >> logs/watchdog.log 2>&1
+    alert_owner "collector-down" "Сборщик чатов был мёртв, сторож его поднял. Проверь health."
   fi
   if flock -n state/tg_poll_loop.lock true 2>/dev/null; then
     echo "$(date '+%F %T') restart poll loop (not running)" >> logs/watchdog.log
     start_poll_loop
+    alert_owner "poll-loop-down" "Цикл обхода чатов не работал, сторож его поднял."
   elif work_hours; then
     age=$(heartbeat_age)
     if [ -z "$age" ] || [ "$age" -gt 1200 ]; then
@@ -61,6 +69,7 @@ while true; do
       stop_poll_loop
       if flock -n state/tg_poll_loop.lock true 2>/dev/null; then
         start_poll_loop
+        alert_owner "poll-loop-stale" "Цикл обхода завис (нет пульса больше 20 минут). Сторож перезапустил его."
       else
         echo "$(date '+%F %T') restart poll loop FAILED: lock still held" >> logs/watchdog.log
       fi

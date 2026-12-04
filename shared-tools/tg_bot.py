@@ -17,7 +17,8 @@ from datetime import datetime, timedelta, timezone
 BASE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.environ.get("TG_BOT_DATA", "/workspace/shared-data/tg")
 DB = os.path.join(DATA, "tg.db")
-STATE = os.path.join(BASE, "state"); LOGS = os.path.join(BASE, "logs")
+STATE = os.environ.get("TG_BOT_STATE") or os.path.join(BASE, "state")
+LOGS = os.environ.get("TG_BOT_LOGS") or os.path.join(BASE, "logs")
 LOCK = os.path.join(STATE, "tg_collector.lock")
 LOGF = os.path.join(LOGS, "tg_bot_collector.log")
 MSK = timezone(timedelta(hours=3))
@@ -83,7 +84,7 @@ def setup_log():
 
 # ---------------- Bot API (read-only methods only) ----------------
 class Api:
-    ALLOWED_METHODS = {"getMe", "getUpdates", "getWebhookInfo", "getBusinessConnection", "getFile", "getChat", "getChatMember"}   # read-only
+    ALLOWED_METHODS = {"getMe", "getUpdates", "getWebhookInfo", "deleteWebhook", "getBusinessConnection", "getFile", "getChat", "getChatMember"}   # read-only, deleteWebhook only to unblock long polling
     SEND_METHODS = {"sendMessage"}   # only via Api(token, allow_send=True), used solely by cmd_send_approved
     def __init__(self, token, allow_send=False):
         self.token = token; self.allow_send = allow_send
@@ -178,6 +179,100 @@ def store_message(c, m, kind, upd_id, edited):
                    m.get("edit_date"), rep.get("message_id"), snip, fwd, mt, mj, json.dumps(m, ensure_ascii=False), upd_id))
     c.execute("UPDATE chats SET last_msg_ts=MAX(COALESCE(last_msg_ts,0),?), msg_count=(SELECT COUNT(*) FROM messages WHERE chat_id=?) WHERE id=?", (ts, ch["id"], ch["id"]))
 
+def apply_updates(c, ups, lg=None):
+    """Store a getUpdates batch. Returns the next offset, or None if the first update failed.
+    A failed store does not acknowledge that update_id or anything after it: Telegram will resend it."""
+    new_offset = None
+    for u in ups:
+        try:
+            store_update(c, u)
+        except Exception as e:
+            if lg is not None:
+                lg.exception("store failed update_id=%s: %s", u.get("update_id"), e)
+            return new_offset
+        new_offset = int(u["update_id"]) + 1
+    return new_offset
+
+OWNER_ALERT = os.path.join(STATE, "owner_alert.json")
+ALERT_MIN_GAP = 6 * 3600
+
+def _read_json(path, default):
+    try:
+        return json.load(open(path, encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+
+def _write_json_atomic(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    json.dump(data, open(tmp, "w", encoding="utf-8"), ensure_ascii=False)
+    os.replace(tmp, path)
+
+def alert_chat_id():
+    """Owner alert chat. Env TG_ALERT_CHAT_ID, or one numeric id in the secrets file. Not a client chat."""
+    v = (os.environ.get("TG_ALERT_CHAT_ID") or "").strip()
+    if not v:
+        path = os.environ.get("TG_ALERT_CHAT_FILE") or "/workspace/shared-data/secrets/tg_alert.chat"
+        try:
+            v = open(path, encoding="utf-8").read().strip()
+        except OSError:
+            return None
+    return int(v) if re.fullmatch(r"-?\d+", v) else None
+
+def notify_owner(reason, detail):
+    """One short status line from the bot to Vika. Deduped per reason. Never prints the token.
+    This is an ops alert, not a client message, so it does not go through send-approved.
+    Without a chat id the alert stays in state/owner_alert.json and health prints it."""
+    os.makedirs(STATE, exist_ok=True)
+    data = _read_json(OWNER_ALERT, {"sent": {}, "open": {}})
+    now = int(time.time())
+    data.setdefault("sent", {}); data.setdefault("open", {})
+    data["open"][reason] = {"detail": detail, "ts": now, "msk": msk(now)}
+    prev = data["sent"].get(reason) or {}
+    gap_ok = now - int(prev.get("ts") or 0) >= ALERT_MIN_GAP
+    chat = alert_chat_id()
+    token = os.environ.get(TOKEN_ENV) or ""
+    sent, err = False, None
+    if not gap_ok:
+        err = "dedup"
+    elif not chat:
+        err = "no TG_ALERT_CHAT_ID"
+    elif not token:
+        err = "no token"
+    else:
+        text = ("Ева, сбой чтения. " + detail)[:3500]
+        try:
+            Api(token, allow_send=True).call("sendMessage", {"chat_id": chat, "text": text}, timeout=30)
+            sent = True
+            data["sent"][reason] = {"ts": now, "msk": msk(now)}
+        except Exception as e:
+            err = type(e).__name__
+    data["open"][reason]["last_try"] = "sent" if sent else err
+    _write_json_atomic(OWNER_ALERT, data)
+    return sent, err
+
+def drop_conflicting_webhook(api, lg):
+    """Long polling cannot run while a webhook is set (409). Drop it, keep pending updates, tell Vika once."""
+    try:
+        wh = api.call("getWebhookInfo")
+    except Exception as e:
+        if lg is not None:
+            lg.warning("getWebhookInfo failed: %s", e)
+        return False
+    if not wh.get("url"):
+        return False
+    try:
+        api.call("deleteWebhook", {"drop_pending_updates": False})
+    except Exception as e:
+        if lg is not None:
+            lg.error("deleteWebhook failed: %s", e)
+        notify_owner("webhook-409", "На боте включён webhook, из-за него сборщик не читает чаты. Снять его не удалось.")
+        return False
+    if lg is not None:
+        lg.error("deleted webhook so long polling can run")
+    notify_owner("webhook-409", "На боте был webhook, из-за него сборщик не читал чаты. Webhook снят, непрочитанные апдейты сохранены, чтение продолжается.")
+    return True
+
 def store_update(c, u):
     now = int(time.time()); uid = u["update_id"]
     for kind in ("message", "business_message", "channel_post"):
@@ -215,10 +310,7 @@ def collector():
     lg = setup_log(); api = Api(token); c = open_db()
     me = api.call("getMe"); lg.info("collector started pid=%s bot=@%s", os.getpid(), me.get("username"))
     meta_set(c, "bot_username", me.get("username")); meta_set(c, "collector_started", int(time.time())); meta_set(c, "collector_pid", os.getpid()); c.commit()
-    try:
-        wh = api.call("getWebhookInfo")
-        if wh.get("url"): lg.error("webhook is set (%s), getUpdates will fail with 409. Not deleting it automatically.", "url hidden")
-    except Exception as e: lg.warning("getWebhookInfo failed: %s", e)
+    drop_conflicting_webhook(api, lg)
     offset = int(meta_get(c, "offset", 0) or 0); fails = 0; first = True
     while True:
         try:
@@ -228,19 +320,27 @@ def collector():
             now = int(time.time())
             if ups:
                 with c:
-                    for u in ups:
-                        try: store_update(c, u)
-                        except Exception as e: lg.exception("store failed update_id=%s: %s", u.get("update_id"), e)
-                    offset = ups[-1]["update_id"] + 1
-                    meta_set(c, "offset", offset); meta_set(c, "last_update_ts", now); meta_set(c, "last_poll_ts", now)
-                    meta_set(c, "updates_total", int(meta_get(c, "updates_total", 0) or 0) + len(ups))
-                lg.info("stored %d updates, offset=%s", len(ups), offset)
+                    advanced = apply_updates(c, ups, lg)
+                    if advanced is not None:
+                        offset = advanced
+                        meta_set(c, "offset", offset); meta_set(c, "last_update_ts", now); meta_set(c, "last_poll_ts", now)
+                        stored_n = sum(1 for u in ups if int(u["update_id"]) < offset)
+                        meta_set(c, "updates_total", int(meta_get(c, "updates_total", 0) or 0) + stored_n)
+                    else:
+                        meta_set(c, "last_error", f"{msk(now)} store failed, offset not moved"); meta_set(c, "last_error_ts", now)
+                incomplete = advanced is None or advanced != int(ups[-1]["update_id"]) + 1
+                lg.info("stored batch offset=%s incomplete=%s", offset, incomplete)
+                if incomplete:
+                    fails += 1
+                    time.sleep(min(5 * fails, 60))
             else:
                 meta_set(c, "last_poll_ts", now); c.commit()
         except ApiError as e:
             fails += 1; lg.error("api error %s", e)
             meta_set(c, "last_error", f"{msk(int(time.time()))} {e}"); meta_set(c, "last_error_ts", int(time.time())); c.commit()
-            time.sleep(min(e.retry or (5 * fails), 60) if e.code != 409 else 30)
+            if e.code == 409:
+                drop_conflicting_webhook(api, lg)
+            time.sleep(min(e.retry or (5 * fails), 60) if e.code != 409 else 5)
         except Exception as e:
             fails += 1; lg.error("poll failed: %s", e); time.sleep(min(5 * fails, 60))
 
@@ -385,6 +485,16 @@ def _print_poll_alert():
             print("ALERT: poll", a)
     else:
         print("poll_alert: нет")
+    data = _read_json(os.path.join(STATE, "owner_alert.json"), {})
+    opened = []
+    for reason, rec in (data.get("open") or {}).items():
+        if isinstance(rec, dict):
+            opened.append(f"{reason}: {rec.get('detail','')} ({rec.get('last_try','?')} {rec.get('msk','')})")
+    if opened:
+        for line in opened:
+            print("ALERT owner:", line)
+    else:
+        print("owner_alert: нет")
 
 # ---------------- allowlist and triage (read-only, no getUpdates) ----------------
 ALLOWLIST_PATH = os.environ.get("TG_BOT_ALLOWLIST") or os.path.join(STATE, "tg_allowlist.json")
@@ -648,19 +758,24 @@ def cmd_check(a):
         print(f"NONE: у бота {a.bot} в базе пока нет чатов из allowlist" + (f" (ждем: {', '.join(str(x) for x in missing)})" if missing else "")); return
     cur = cursor_get("check-" + a.bot)
     last_rowid = int(cur.get("rowid", 0))
-    maxrow = c.execute("SELECT COALESCE(MAX(rowid),0) m FROM messages").fetchone()["m"]
-    q = f"SELECT rowid AS rid, * FROM messages WHERE rowid>? AND chat_id IN ({','.join('?'*len(ids))}) ORDER BY ts, message_id"
+    q = f"SELECT rowid AS rid, * FROM messages WHERE rowid>? AND chat_id IN ({','.join('?'*len(ids))}) ORDER BY rowid"
     rows = c.execute(q, [last_rowid] + ids).fetchall()
     cmap = {r["id"]: r for r in matched}
     own = owners(c)
-    if not a.peek: cursor_set("check-" + a.bot, {"rowid": maxrow, "checked_msk": msk(int(time.time())), "bot": a.bot})
     if not rows:
         print(f"NONE: новых сообщений в чатах {a.bot} нет (чатов в базе {len(ids)})"); return
-    chats_n = len({r["chat_id"] for r in rows})
-    print(f"HIT: {len(rows)} новых в {chats_n} чатах бота {a.bot}" + (" (курсор не сдвинут, режим peek)" if a.peek else ""))
-    view = rows[-a.limit:] if len(rows) > a.limit else rows
-    if len(rows) > a.limit: print(f"# показаны последние {a.limit} из {len(rows)}, остальные читай командой read --bot {a.bot}")
-    for r in view:
+    view = rows[:a.limit]
+    left = len(rows) - len(view)
+    if not a.peek:
+        last = int(view[-1]["rid"])
+        cursor_set("check-" + a.bot, {"rowid": last, "checked_msk": msk(int(time.time())), "bot": a.bot})
+        # Same rows are closed for the poll queue. Only the prefix actually printed, never the global max.
+        cursor_forward("poll-" + a.bot, last)
+    print(f"HIT: {len(rows)} новых в {len({r['chat_id'] for r in rows})} чатах бота {a.bot}, показано {len(view)}" + (" (курсор не сдвинут, режим peek)" if a.peek else ""))
+    if left:
+        print(f"# ещё {left} не показаны. Курсор стоит на последней показанной строке, следующая проверка доберёт. Ничего не выброшено.")
+    shown = sorted(view, key=lambda r: (r["ts"], r["message_id"]))
+    for r in shown:
         ch = cmap[r["chat_id"]]
         who = "ВИКА" if (r["sender_id"] in own and r["sender_id"]) else (r["sender_name"] or "?")
         t = datetime.fromtimestamp(r["ts"], MSK).strftime("%d.%m %H:%M")
@@ -879,6 +994,10 @@ def cmd_send_approved(a):
         f.write(f"{now} draft={d['draft_id']} mode={mode} chat={d['chat_id']} by={d.get('author')} message_id={d['message_id']} sha256={d['sha256']} approval={json.dumps(a.approval, ensure_ascii=False)}\n")
     print(f"SENT ({_who_line(mode)}) draft {d['draft_id']} to chat {d['chat_id']} message_id={d['message_id']} at {now}")
 
+def cmd_alert_owner(a):
+    sent, err = notify_owner(a.reason, a.detail)
+    print(f"{'SENT' if sent else 'NOT_SENT'}: {err or 'ok'}")
+
 def main():
     p = argparse.ArgumentParser(description=__doc__); sp = p.add_subparsers(dest="cmd", required=True)
     sp.add_parser("collect"); sp.add_parser("health")
@@ -896,8 +1015,9 @@ def main():
     sp.add_parser("bizconn")
     x = sp.add_parser("send-draft"); x.add_argument("--chat", required=True); x.add_argument("--text-file", required=True); x.add_argument("--by", required=True)
     x = sp.add_parser("send-approved", help="ТОЛЬКО КЛЕО после явного да Вики"); x.add_argument("--draft", required=True); x.add_argument("--approval", required=True); x.add_argument("--dry-run", action="store_true")
+    x = sp.add_parser("alert-owner", help="служебный сигнал Вике, не клиентское сообщение"); x.add_argument("--reason", required=True); x.add_argument("--detail", required=True)
     a = p.parse_args()
     if getattr(a, "bot", None) in ("Варя", "варя", "varya", "Varya"): a.bot = "Варвар"  # переименование 02.12.2026: старое имя в --bot принимаем как алиас
     {"bizconn": lambda a: cmd_bizconn(a), "send-draft": lambda a: cmd_send_draft(a), "send-approved": lambda a: cmd_send_approved(a), "collect": lambda a: collector(), "chats": cmd_chats, "read": cmd_read, "search": cmd_search, "health": cmd_health,
-     "allowlist": cmd_allowlist, "unowned": cmd_unowned, "triage": cmd_triage, "check": cmd_check, "digest": cmd_digest}[a.cmd](a)
+     "allowlist": cmd_allowlist, "unowned": cmd_unowned, "triage": cmd_triage, "check": cmd_check, "digest": cmd_digest, "alert-owner": cmd_alert_owner}[a.cmd](a)
 if __name__ == "__main__": main()
