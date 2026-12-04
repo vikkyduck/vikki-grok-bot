@@ -769,6 +769,78 @@ def memory_save(items):
         for it in items:
             f.write(json.dumps(it, ensure_ascii=False) + "\n")
     os.replace(tmp, MEMORY_PATH)
+    memory_backup(items)
+
+def memory_backup_dirs():
+    return [os.path.join(STATE, "memory-backup"), os.path.join(DATA, "memory-backup")]
+
+def memory_backup(items, keep=30):
+    """Two local copies of the memory file. Not git: the repo is public."""
+    if not items:
+        return []
+    stamp = datetime.now(MSK).strftime("%Y%m%d-%H%M%S") + f"-{time.time_ns() % 1000:03d}"
+    payload = "".join(json.dumps(it, ensure_ascii=False) + "\n" for it in items)
+    written = []
+    for folder in memory_backup_dirs():
+        try:
+            os.makedirs(folder, mode=0o700, exist_ok=True)
+            path = os.path.join(folder, f"memory-{stamp}.jsonl")
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(payload)
+            os.replace(tmp, path)
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+            names = sorted(p for p in os.listdir(folder) if p.startswith("memory-") and p.endswith(".jsonl"))
+            for old in names[:-keep]:
+                try:
+                    os.remove(os.path.join(folder, old))
+                except OSError:
+                    pass
+            written.append(path)
+        except OSError:
+            continue
+    return written
+
+def memory_backup_files():
+    found = []
+    for folder in memory_backup_dirs():
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            continue
+        for name in names:
+            if name.startswith("memory-") and name.endswith(".jsonl"):
+                path = os.path.join(folder, name)
+                try:
+                    found.append((os.path.getmtime(path), path))
+                except OSError:
+                    continue
+    found.sort()
+    return [p for _, p in found]
+
+def memory_restore(stamp=None, force=False):
+    files = memory_backup_files()
+    if stamp:
+        files = [p for p in files if stamp in os.path.basename(p)]
+    if not files:
+        return None
+    if memory_load() and not force:
+        sys.exit("REFUSED: память не пустая, для замены нужен --force")
+    src = files[-1]
+    items = []
+    for line in open(src, encoding="utf-8"):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            items.append(json.loads(line))
+        except ValueError:
+            continue
+    memory_save(items)
+    return src, len(items)
 
 def memory_mutate(fn):
     os.makedirs(STATE, exist_ok=True)
@@ -838,6 +910,22 @@ def cmd_memory(a):
         print(f"OK id={it['id']} scope={it['scope']}")
     elif a.mem_cmd == "done":
         print("OK" if memory_done(a.id) else "NO_SUCH")
+    elif a.mem_cmd == "backups":
+        files = memory_backup_files()
+        if not files:
+            print("NONE")
+            return
+        seen = []
+        for p in files:
+            name = os.path.basename(p)
+            if name in seen:
+                continue
+            seen.append(name)
+        for name in seen[-20:]:
+            print(name)
+    elif a.mem_cmd == "restore":
+        got = memory_restore(getattr(a, "stamp", None), getattr(a, "force", False))
+        print("NONE" if not got else f"OK restored {got[1]} from {os.path.basename(got[0])}")
     else:
         rows = memory_open(a.bot, 40)
         if not rows:
@@ -1128,6 +1216,8 @@ def main():
     a1 = ms.add_parser("add"); a1.add_argument("--by", required=True); a1.add_argument("--text", required=True); a1.add_argument("--scope", help="кому видно, по умолчанию автор"); a1.add_argument("--all", action="store_true", help="видно всем ботам")
     d1 = ms.add_parser("done"); d1.add_argument("--id", required=True, type=int)
     l1 = ms.add_parser("list"); l1.add_argument("--bot")
+    ms.add_parser("backups")
+    r1 = ms.add_parser("restore"); r1.add_argument("--stamp"); r1.add_argument("--force", action="store_true")
     a = p.parse_args()
     if getattr(a, "bot", None) in ("Варя", "варя", "varya", "Varya"): a.bot = "Варвар"  # переименование 02.12.2026: старое имя в --bot принимаем как алиас
     {"bizconn": lambda a: cmd_bizconn(a), "send-draft": lambda a: cmd_send_draft(a), "send-approved": lambda a: cmd_send_approved(a), "collect": lambda a: collector(), "chats": cmd_chats, "read": cmd_read, "search": cmd_search, "health": cmd_health,

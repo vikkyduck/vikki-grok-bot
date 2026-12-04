@@ -100,6 +100,22 @@ def test_memory_survives_and_stays_scoped():
     except SystemExit:
         check("secret is refused", True)
 
+def test_memory_backup_restores_after_delete():
+    T.memory_add("Клео", "первое", "all")
+    T.memory_add("Клео", "второе", "all")
+    copies = T.memory_backup_files()
+    check("backup written in both places", len(copies) >= 2)
+    os.remove(T.MEMORY_PATH)
+    check("live memory file removed", not os.path.exists(T.MEMORY_PATH))
+    src, n = T.memory_restore()
+    texts = [it["text"] for it in T.memory_load()]
+    check("restore brings both notes back", n >= 2 and "первое" in texts and "второе" in texts and src)
+    for i in range(3):
+        T.memory_backup([{"id": i, "status": "open", "text": "x", "scope": "all", "by": "t"}], keep=2)
+    for folder in T.memory_backup_dirs():
+        names = [p for p in os.listdir(folder) if p.startswith("memory-")]
+        check("old backups are trimmed", len(names) <= 2)
+
 if __name__ == "__main__":
     test_offset_stops_on_store_error()
     test_offset_none_when_first_fails()
@@ -108,6 +124,7 @@ if __name__ == "__main__":
     test_check_keeps_unshown_prefix()
     test_alert_without_chat_is_visible()
     test_memory_survives_and_stays_scoped()
+    test_memory_backup_restores_after_delete()
     if fails:
         print(fails, "failed")
         sys.exit(1)
