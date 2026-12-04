@@ -87,6 +87,19 @@ def test_alert_without_chat_is_visible():
     sent, err = T.notify_owner("webhook-409", "тест")
     check("missing alert chat is recorded, not pretended sent", (not sent) and err == "no TG_ALERT_CHAT_ID")
 
+def test_memory_survives_and_stays_scoped():
+    it = T.memory_add("Ника", "Ждет да Вики на черновик ролика", "Ника")
+    shared = T.memory_add("Клео", "Общее: созвон перенесен", "all")
+    check("own note is visible to its bot", any(x["id"] == it["id"] for x in T.memory_open("Ника")))
+    check("other bot does not see a scoped note", all(x["id"] != it["id"] for x in T.memory_open("Соня")))
+    check("shared note is visible to every bot", any(x["id"] == shared["id"] for x in T.memory_open("Соня")))
+    check("done removes it from the open list", T.memory_done(it["id"]) and all(x["id"] != it["id"] for x in T.memory_open("Ника")))
+    try:
+        T.memory_add("Ника", "api_hash=secret", "Ника")
+        check("secret is refused", False)
+    except SystemExit:
+        check("secret is refused", True)
+
 if __name__ == "__main__":
     test_offset_stops_on_store_error()
     test_offset_none_when_first_fails()
@@ -94,6 +107,7 @@ if __name__ == "__main__":
     test_ack_does_not_skip()
     test_check_keeps_unshown_prefix()
     test_alert_without_chat_is_visible()
+    test_memory_survives_and_stays_scoped()
     if fails:
         print(fails, "failed")
         sys.exit(1)

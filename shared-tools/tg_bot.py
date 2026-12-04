@@ -742,6 +742,110 @@ def cursor_set(name, data):
     json.dump(data, open(tmp, "w", encoding="utf-8"), ensure_ascii=False)
     os.replace(tmp, cursor_path(name))
 
+MEMORY_PATH = os.path.join(STATE, "memory.jsonl")
+MEMORY_TEXT_MAX = 400
+
+def memory_load():
+    items = []
+    try:
+        lines = open(MEMORY_PATH, encoding="utf-8")
+    except OSError:
+        return items
+    with lines:
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                items.append(json.loads(line))
+            except ValueError:
+                continue
+    return items
+
+def memory_save(items):
+    os.makedirs(STATE, exist_ok=True)
+    tmp = MEMORY_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        for it in items:
+            f.write(json.dumps(it, ensure_ascii=False) + "\n")
+    os.replace(tmp, MEMORY_PATH)
+
+def memory_mutate(fn):
+    os.makedirs(STATE, exist_ok=True)
+    lockf = open(MEMORY_PATH + ".lock", "a+")
+    try:
+        fcntl.flock(lockf, fcntl.LOCK_EX)
+        items = memory_load()
+        result = fn(items)
+        memory_save(items)
+        return result
+    finally:
+        fcntl.flock(lockf, fcntl.LOCK_UN)
+        lockf.close()
+
+def memory_open(bot=None, limit=8):
+    rows = []
+    for it in memory_load():
+        if it.get("status") != "open":
+            continue
+        scope = it.get("scope") or "all"
+        if bot and scope not in ("all", bot):
+            continue
+        rows.append(it)
+    return rows[-limit:]
+
+def memory_add(by, text, scope):
+    text = " ".join((text or "").split())
+    if not text:
+        sys.exit("REFUSED: пустой текст")
+    if len(text) > MEMORY_TEXT_MAX:
+        sys.exit(f"REFUSED: длиннее {MEMORY_TEXT_MAX} символов")
+    if re.search(r"api_hash|api_id|bot\d{6,}:|TG_[A-Z0-9_]*TOKEN|парол|session", text, re.I):
+        sys.exit("REFUSED: в память не пишем секреты и токены")
+    def add(items):
+        nxt = 1 + max((int(it.get("id") or 0) for it in items), default=0)
+        it = {"id": nxt, "ts": msk(int(time.time())), "by": by, "scope": scope, "text": text, "status": "open"}
+        items.append(it)
+        return it
+    return memory_mutate(add)
+
+def memory_done(item_id):
+    found = {"ok": False}
+    def close(items):
+        for it in items:
+            if int(it.get("id") or 0) == int(item_id) and it.get("status") == "open":
+                it["status"] = "done"
+                it["done_ts"] = msk(int(time.time()))
+                found["ok"] = True
+                return True
+        return False
+    memory_mutate(close)
+    return found["ok"]
+
+def print_memory(bot=None, limit=8):
+    rows = memory_open(bot, limit)
+    if not rows:
+        return
+    print("# память, открыто:")
+    for it in rows:
+        print(f"# {it['id']} | {it.get('scope')} | {it.get('by')} | {it.get('text')}")
+    print("# записать: tg_bot.py memory add --by ИМЯ --text \"...\". закрыть: tg_bot.py memory done --id N")
+
+def cmd_memory(a):
+    if a.mem_cmd == "add":
+        scope = "all" if a.all else (a.scope or a.by)
+        it = memory_add(a.by, a.text, scope)
+        print(f"OK id={it['id']} scope={it['scope']}")
+    elif a.mem_cmd == "done":
+        print("OK" if memory_done(a.id) else "NO_SUCH")
+    else:
+        rows = memory_open(a.bot, 40)
+        if not rows:
+            print("NONE")
+            return
+        for it in rows:
+            print(f"{it['id']} | {it.get('scope')} | {it.get('by')} | {it.get('text')}")
+
 def visible_note(notes, ch):
     note = (notes or {}).get(str(ch["id"])) or (notes or {}).get(ch["title"] or "") or ""
     m = re.search(r"ВИДИТ:\s*([^.]+)", note)
@@ -763,6 +867,7 @@ def cmd_check(a):
     cmap = {r["id"]: r for r in matched}
     own = owners(c)
     if not rows:
+        print_memory(a.bot)
         print(f"NONE: новых сообщений в чатах {a.bot} нет (чатов в базе {len(ids)})"); return
     view = rows[:a.limit]
     left = len(rows) - len(view)
@@ -772,6 +877,7 @@ def cmd_check(a):
         # Same rows are closed for the poll queue. Only the prefix actually printed, never the global max.
         cursor_forward("poll-" + a.bot, last)
     print(f"HIT: {len(rows)} новых в {len({r['chat_id'] for r in rows})} чатах бота {a.bot}, показано {len(view)}" + (" (курсор не сдвинут, режим peek)" if a.peek else ""))
+    print_memory(a.bot)
     if left:
         print(f"# ещё {left} не показаны. Курсор стоит на последней показанной строке, следующая проверка доберёт. Ничего не выброшено.")
     shown = sorted(view, key=lambda r: (r["ts"], r["message_id"]))
@@ -847,8 +953,10 @@ def cmd_digest(a):
     if a.mark or (use_cursor and not a.peek):
         cursor_set(name, {"until": until, "built_msk": msk(until), "scope": a.bot or "all"})
     if not total:
+        print_memory(a.bot)
         print(f"NONE: за окно {window} договоренностей, обещаний и сроков нет (сообщений в окне {len(rows)}, без текста {silent})"); return
     print(f"HIT: за окно {window}: {total} строк из {len(rows)} сообщений. Без пересказа, только договоренности. Источник у каждой строки: чат, время, автор")
+    print_memory(a.bot)
     for title, items in sec.items():
         if not items: continue
         print(f"## {title}: {len(items)}")
@@ -1016,8 +1124,12 @@ def main():
     x = sp.add_parser("send-draft"); x.add_argument("--chat", required=True); x.add_argument("--text-file", required=True); x.add_argument("--by", required=True)
     x = sp.add_parser("send-approved", help="ТОЛЬКО КЛЕО после явного да Вики"); x.add_argument("--draft", required=True); x.add_argument("--approval", required=True); x.add_argument("--dry-run", action="store_true")
     x = sp.add_parser("alert-owner", help="служебный сигнал Вике, не клиентское сообщение"); x.add_argument("--reason", required=True); x.add_argument("--detail", required=True)
+    x = sp.add_parser("memory"); ms = x.add_subparsers(dest="mem_cmd", required=True)
+    a1 = ms.add_parser("add"); a1.add_argument("--by", required=True); a1.add_argument("--text", required=True); a1.add_argument("--scope", help="кому видно, по умолчанию автор"); a1.add_argument("--all", action="store_true", help="видно всем ботам")
+    d1 = ms.add_parser("done"); d1.add_argument("--id", required=True, type=int)
+    l1 = ms.add_parser("list"); l1.add_argument("--bot")
     a = p.parse_args()
     if getattr(a, "bot", None) in ("Варя", "варя", "varya", "Varya"): a.bot = "Варвар"  # переименование 02.12.2026: старое имя в --bot принимаем как алиас
     {"bizconn": lambda a: cmd_bizconn(a), "send-draft": lambda a: cmd_send_draft(a), "send-approved": lambda a: cmd_send_approved(a), "collect": lambda a: collector(), "chats": cmd_chats, "read": cmd_read, "search": cmd_search, "health": cmd_health,
-     "allowlist": cmd_allowlist, "unowned": cmd_unowned, "triage": cmd_triage, "check": cmd_check, "digest": cmd_digest, "alert-owner": cmd_alert_owner}[a.cmd](a)
+     "allowlist": cmd_allowlist, "unowned": cmd_unowned, "triage": cmd_triage, "check": cmd_check, "digest": cmd_digest, "alert-owner": cmd_alert_owner, "memory": cmd_memory}[a.cmd](a)
 if __name__ == "__main__": main()

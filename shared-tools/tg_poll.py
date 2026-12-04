@@ -289,6 +289,8 @@ def once(a):
                     retry[n] = True
             body["ack"] = ack
             body["ack_note"] = "Курсор не сдвинут, пока разбор не закрыт (check по показанным строкам или ack). Повтор значит, что прошлый разбор не закрыт: не дублируй черновики."
+            body["memory"] = {n: [{"id": it["id"], "by": it.get("by"), "text": it.get("text")} for it in T.memory_open(n, 8)] for n in names}
+            body["memory_note"] = "Открытые решения с прошлых разов. Новое: tg_bot.py memory add --by ИМЯ --text \"...\". Сделанное: tg_bot.py memory done --id N. Секреты и тексты чужих сообщений сюда не писать."
             if retry:
                 body["retry"] = retry
             tot = max(len(plan[n]["chunks"]) for n in names)
