@@ -116,6 +116,13 @@ def test_memory_backup_restores_after_delete():
         names = [p for p in os.listdir(folder) if p.startswith("memory-")]
         check("old backups are trimmed", len(names) <= 2)
 
+def test_drive_without_token_leaves_local_memory():
+    os.environ.pop("GDRIVE_ACCESS_TOKEN", None)
+    T.memory_add("Клео", "локально, пока нет ключа Диска", "all")
+    ok, err = T.memory_drive_push(T.memory_load())
+    check("sheet is not touched without a token", ok is False and err == "no token")
+    check("local note still exists", any(it["text"] == "локально, пока нет ключа Диска" for it in T.memory_load()))
+
 if __name__ == "__main__":
     test_offset_stops_on_store_error()
     test_offset_none_when_first_fails()
@@ -125,6 +132,7 @@ if __name__ == "__main__":
     test_alert_without_chat_is_visible()
     test_memory_survives_and_stays_scoped()
     test_memory_backup_restores_after_delete()
+    test_drive_without_token_leaves_local_memory()
     if fails:
         print(fails, "failed")
         sys.exit(1)

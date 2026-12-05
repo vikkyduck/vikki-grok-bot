@@ -11,7 +11,7 @@ Commands: collect (daemon, one instance) | chats [--bot NAME] | read --chat X --
 Work hours: check/triage run Mon-Fri 09-20 MSK, digest Mon-Fri 07-22 MSK. Saturday and Sunday: NONE (Vika's decision 02.12.2026), the only exception is check --weekends for the daily evening report to Olga (Соня, 23:30). --force ignores the gate (manual use by Клео only).
 Allowlist (optional): state/tg_allowlist.json or env TG_BOT_ALLOWLIST. With --bot, read/search/chats see only that bot's chats. unowned/triage are read-only and never call getUpdates.
 Times are Europe/Moscow. Only messages since the bot was connected (02.12.2026) are visible, no history."""
-import argparse, fcntl, json, logging, logging.handlers, os, re, sqlite3, sys, time, urllib.request, urllib.error
+import argparse, fcntl, json, logging, logging.handlers, os, re, sqlite3, sys, time, urllib.parse, urllib.request, urllib.error
 from datetime import datetime, timedelta, timezone
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -744,6 +744,57 @@ def cursor_set(name, data):
 
 MEMORY_PATH = os.path.join(STATE, "memory.jsonl")
 MEMORY_TEXT_MAX = 400
+MEMORY_SHEET_ID = "1jkuAnTj9mkPovlegRj2ME0COzCEQx9Ow2OD18q5Mo4Y"
+MEMORY_SHEET_URL = "https://docs.google.com/spreadsheets/d/1jkuAnTj9mkPovlegRj2ME0COzCEQx9Ow2OD18q5Mo4Y/edit"
+MEMORY_SHEET_TAB = "память"
+
+def memory_drive_token():
+    env = (os.environ.get("GDRIVE_ACCESS_TOKEN") or "").strip()
+    if env:
+        return env
+    for path in ("/home/box/.secrets/gdrive_token", os.path.join(STATE, "gdrive_token")):
+        try:
+            token = open(path, encoding="utf-8").read().strip()
+        except OSError:
+            continue
+        if token:
+            return token
+    return ""
+
+def memory_drive_push(items):
+    """Rewrite the private Google Sheet from the local memory. No token means the sheet is left untouched."""
+    token = memory_drive_token()
+    status_path = os.path.join(STATE, "memory-drive-status.json")
+    if not token:
+        try:
+            json.dump({"ok": False, "error": "no token", "url": MEMORY_SHEET_URL}, open(status_path, "w", encoding="utf-8"))
+        except OSError:
+            pass
+        return False, "no token"
+    rows = [["id", "ts", "by", "scope", "status", "text", "done_ts"]]
+    for it in items:
+        rows.append([it.get("id"), it.get("ts") or "", it.get("by") or "", it.get("scope") or "", it.get("status") or "", it.get("text") or "", it.get("done_ts") or ""])
+    while len(rows) < 201:
+        rows.append(["", "", "", "", "", "", ""])
+    range_ = urllib.parse.quote(f"'{MEMORY_SHEET_TAB}'!A1:G200")
+    url = f"https://sheets.googleapis.com/v4/spreadsheets/{MEMORY_SHEET_ID}/values/{range_}?valueInputOption=RAW"
+    req = urllib.request.Request(url, data=json.dumps({"values": rows, "majorDimension": "ROWS"}).encode("utf-8"), method="PUT",
+                                 headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            resp.read()
+    except Exception as e:
+        err = str(e)[:200]
+        try:
+            json.dump({"ok": False, "error": err, "url": MEMORY_SHEET_URL}, open(status_path, "w", encoding="utf-8"))
+        except OSError:
+            pass
+        return False, err
+    try:
+        json.dump({"ok": True, "rows": len(items), "url": MEMORY_SHEET_URL, "ts": msk(int(time.time()))}, open(status_path, "w", encoding="utf-8"))
+    except OSError:
+        pass
+    return True, ""
 
 def memory_load():
     items = []
@@ -770,6 +821,10 @@ def memory_save(items):
             f.write(json.dumps(it, ensure_ascii=False) + "\n")
     os.replace(tmp, MEMORY_PATH)
     memory_backup(items)
+    try:
+        memory_drive_push(items)
+    except Exception:
+        pass
 
 def memory_backup_dirs():
     return [os.path.join(STATE, "memory-backup"), os.path.join(DATA, "memory-backup")]
@@ -926,6 +981,10 @@ def cmd_memory(a):
     elif a.mem_cmd == "restore":
         got = memory_restore(getattr(a, "stamp", None), getattr(a, "force", False))
         print("NONE" if not got else f"OK restored {got[1]} from {os.path.basename(got[0])}")
+    elif a.mem_cmd == "drive":
+        ok, err = memory_drive_push(memory_load())
+        print(MEMORY_SHEET_URL)
+        print("OK" if ok else f"NOT_SENT: {err}")
     else:
         rows = memory_open(a.bot, 40)
         if not rows:
@@ -1218,6 +1277,7 @@ def main():
     l1 = ms.add_parser("list"); l1.add_argument("--bot")
     ms.add_parser("backups")
     r1 = ms.add_parser("restore"); r1.add_argument("--stamp"); r1.add_argument("--force", action="store_true")
+    ms.add_parser("drive")
     a = p.parse_args()
     if getattr(a, "bot", None) in ("Варя", "варя", "varya", "Varya"): a.bot = "Варвар"  # переименование 02.12.2026: старое имя в --bot принимаем как алиас
     {"bizconn": lambda a: cmd_bizconn(a), "send-draft": lambda a: cmd_send_draft(a), "send-approved": lambda a: cmd_send_approved(a), "collect": lambda a: collector(), "chats": cmd_chats, "read": cmd_read, "search": cmd_search, "health": cmd_health,
