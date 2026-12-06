@@ -3,7 +3,9 @@
 Шаги: берет из базы сообщения с таким media_type без расшифровки -> getFile -> скачивает во временный файл (state/voice_tmp) ->
 расшифровывает -> пишет текст в таблицу transcripts и в messages.text в виде "[голосовое 0:42] текст" (только если у сообщения нет своего текста) -> удаляет аудио.
 Коллектор getUpdates не трогает и не блокирует (отдельный процесс, своя блокировка state/tg_voice.lock). Токен только из env, не печатается и не логируется.
-Использование: tg_voice.py once [--budget SEC] [--model medium|small|base] [--max-audio SEC] [--chat ID] [--dry-run]   (лог: logs/voice.log, только счетчики и время, без текстов)"""
+Использование: tg_voice.py once [--budget SEC] [--model medium|small|base] [--max-audio SEC] [--chat ID] [--dry-run]   (лог: logs/voice.log, только счетчики и время, без текстов)
+               tg_voice.py retry-failed   вернуть в очередь голосовые, которые не расшифровались (например, пока не было пакета)
+Нет пакета faster-whisper (после обновления бокса): очередь не трогается, попытки не тратятся, код выхода 3 и тревога Вике. Лечится ./setup.sh."""
 import argparse, fcntl, json, os, sys, time, tempfile
 BASE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, BASE)
 import tg_bot as T
@@ -65,6 +67,15 @@ def run(a):
     if a.dry_run:
         for r, m in items: print(f"would transcribe chat={r['chat_id']} msg={r['message_id']} {r['media_type']} {m.get('duration')}s")
         return
+    try:   # до первой попытки: без пакета расшифровка невозможна, и это не вина голосового, попытки не тратим
+        from faster_whisper import WhisperModel
+    except ImportError as e:
+        log(f"faster-whisper missing ({type(e).__name__}), queue kept: {len(items)}. Run ./setup.sh")
+        T.notify_owner("voice-package", "Голосовые не расшифровываются: на боксе нет пакета faster-whisper (обычно после обновления бокса). "
+                       "Нужно выполнить cd /workspace/shared-tools && ./setup.sh. Очередь сохранена, после установки голосовые расшифруются.")
+        print(f"ERROR: faster-whisper не установлен, голосовые в очереди: {len(items)}. Запусти ./setup.sh", file=sys.stderr)
+        sys.exit(3)
+    T.clear_owner_alert("voice-package")
     token = os.environ.get(T.TOKEN_ENV)
     if not token: sys.exit(f"ERROR: env {T.TOKEN_ENV} is not set")
     api = T.Api(token); started = time.time(); model = None; done = 0; failed = 0
@@ -82,7 +93,6 @@ def run(a):
             if not fi.get("file_path"): raise RuntimeError("no file_path")
             api.download(fi["file_path"], path)
             if model is None:
-                from faster_whisper import WhisperModel
                 model = WhisperModel(a.model, device="cpu", compute_type="int8", cpu_threads=4, download_root=MODEL_DIR)
             t1 = time.time()
             segs, info = model.transcribe(path, language="ru", beam_size=a.beam, vad_filter=True, condition_on_previous_text=False)
@@ -103,9 +113,21 @@ def run(a):
             except OSError: pass
     if done or failed: print(f"voice: done={done} failed={failed}")
 
+def retry_failed():
+    """Вернуть в очередь голосовые, которые не расшифровались: failed и skipped_killed получают attempts=0."""
+    c = T.open_db()
+    n = c.execute("UPDATE transcripts SET status='failed', attempts=0, updated=? WHERE status IN ('failed','skipped_killed')", (int(time.time()),)).rowcount
+    c.commit()
+    log(f"retry-failed: {n} back in queue")
+    print(f"OK: в очередь возвращено {n}")
+
 def main():
     p = argparse.ArgumentParser(description=__doc__); sp = p.add_subparsers(dest="cmd", required=True)
     x = sp.add_parser("once"); x.add_argument("--budget", type=int, default=240); x.add_argument("--model", default="medium")
     x.add_argument("--max-audio", type=int, default=900); x.add_argument("--chat"); x.add_argument("--dry-run", action="store_true"); x.add_argument("--beam", type=int, default=5)
-    run(p.parse_args())
+    sp.add_parser("retry-failed")
+    a = p.parse_args()
+    if a.cmd == "retry-failed":
+        return retry_failed()
+    run(a)
 if __name__ == "__main__": main()

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """tg_bot.py - READ-ONLY Telegram access for Vika's bot team via bot @eva_reader_bot (Bot API).
 One collector process long-polls getUpdates and stores everything in SQLite. All other commands read that DB.
-Sending exists ONLY as a guarded two-step: send-draft (writes a pending draft, sends nothing) and send-approved (run by Клео only, after Vika's explicit "да" on the exact text and chat, once per draft). Token only from env TG_EVA_READER_BOT_TOKEN (never printed, never logged, never saved).
+Sending exists ONLY as a guarded two-step: send-draft (writes a pending draft, sends nothing) and send-approved (run by Клео only, after Vika's explicit "да" on the exact text and chat, once per draft). Token from env TG_EVA_READER_BOT_TOKEN or the box secrets file (box_env.py, chmod 600), never printed, never logged.
 
 Commands: collect (daemon, one instance) | chats [--bot NAME] | read --chat X --since T [--limit N] [--bot NAME] | search TEXT [--chat X] [--bot NAME] | health | allowlist [--bot NAME] | unowned | triage [--since T] [--limit N] [--force]
           | check --bot NAME [--hours 9-20] [--weekends] [--peek] [--force] (new messages in the bot's chats since the last check, prints HIT/NONE, cursor in state/cursors/)
@@ -15,6 +15,11 @@ import argparse, fcntl, json, logging, logging.handlers, os, re, sqlite3, sys, t
 from datetime import datetime, timedelta, timezone
 
 BASE = os.path.dirname(os.path.abspath(__file__))
+try:   # ключи из файла секретов (box_env.py): фоновые процессы видят новый ключ без перезапуска бокса. Нет модуля - только env, как раньше
+    if BASE not in sys.path: sys.path.insert(0, BASE)
+    import box_env; box_env.load()
+except Exception:
+    pass
 DATA = os.environ.get("TG_BOT_DATA", "/workspace/shared-data/tg")
 DB = os.path.join(DATA, "tg.db")
 STATE = os.environ.get("TG_BOT_STATE") or os.path.join(BASE, "state")
@@ -100,7 +105,12 @@ class Api:
             body = e.read()
         except Exception as e:
             raise RuntimeError(f"network error: {type(e).__name__}")   # never include the URL
-        j = json.loads(body)
+        try:
+            j = json.loads(body)
+        except ValueError:   # прокси или шлюз вернул HTML вместо ответа Telegram: исход запроса неизвестен
+            raise RuntimeError(f"bad response, not JSON ({len(body or b'')} bytes), probably the proxy")
+        if not isinstance(j, dict):
+            raise RuntimeError("bad response, not a JSON object")
         if not j.get("ok"): raise ApiError(j.get("error_code"), j.get("description", ""), (j.get("parameters") or {}).get("retry_after"))
         return j["result"]
 def _api_download(self, file_path, dest, timeout=120, max_bytes=25_000_000):
@@ -219,37 +229,74 @@ def alert_chat_id():
             return None
     return int(v) if re.fullmatch(r"-?\d+", v) else None
 
+def _alert_lock():
+    os.makedirs(STATE, exist_ok=True)
+    f = open(OWNER_ALERT + ".lock", "a+")
+    fcntl.flock(f, fcntl.LOCK_EX)
+    return f
+
 def notify_owner(reason, detail):
     """One short status line from the bot to Vika. Deduped per reason. Never prints the token.
     This is an ops alert, not a client message, so it does not go through send-approved.
-    Without a chat id the alert stays in state/owner_alert.json and health prints it."""
-    os.makedirs(STATE, exist_ok=True)
-    data = _read_json(OWNER_ALERT, {"sent": {}, "open": {}})
-    now = int(time.time())
-    data.setdefault("sent", {}); data.setdefault("open", {})
-    data["open"][reason] = {"detail": detail, "ts": now, "msk": msk(now)}
-    prev = data["sent"].get(reason) or {}
-    gap_ok = now - int(prev.get("ts") or 0) >= ALERT_MIN_GAP
-    chat = alert_chat_id()
-    token = os.environ.get(TOKEN_ENV) or ""
-    sent, err = False, None
-    if not gap_ok:
-        err = "dedup"
-    elif not chat:
-        err = "no TG_ALERT_CHAT_ID"
-    elif not token:
-        err = "no token"
-    else:
-        text = ("Ева, сбой чтения. " + detail)[:3500]
+    Without a chat id the alert stays in state/owner_alert.json and health prints it.
+    When the cause is gone, clear_owner_alert(reason) removes it from the open list."""
+    lk = _alert_lock()
+    try:
+        data = _read_json(OWNER_ALERT, {"sent": {}, "open": {}})
+        now = int(time.time())
+        data.setdefault("sent", {}); data.setdefault("open", {})
+        data["open"][reason] = {"detail": detail, "ts": now, "msk": msk(now)}
+        prev = data["sent"].get(reason) or {}
+        gap_ok = now - int(prev.get("ts") or 0) >= ALERT_MIN_GAP
+        chat = alert_chat_id()
+        token = os.environ.get(TOKEN_ENV) or ""
+        sent, err = False, None
+        if not gap_ok:
+            err = "dedup"
+        elif not chat:
+            err = "no TG_ALERT_CHAT_ID"
+        elif not token:
+            err = "no token"
+        else:
+            text = ("Сбой на боксе ботов. " + detail)[:3500]
+            try:
+                Api(token, allow_send=True).call("sendMessage", {"chat_id": chat, "text": text}, timeout=30)
+                sent = True
+                data["sent"][reason] = {"ts": now, "msk": msk(now)}
+            except Exception as e:
+                err = type(e).__name__
+        data["open"][reason]["last_try"] = "sent" if sent else err
+        _write_json_atomic(OWNER_ALERT, data)
+        return sent, err
+    finally:
+        lk.close()
+
+def clear_owner_alert(reason):
+    """Причина прошла: убрать тревогу из открытых, чтобы health не показывал старое. Дедуп отправки (6 ч) остается."""
+    if not os.path.exists(OWNER_ALERT):
+        return False
+    lk = _alert_lock()
+    try:
+        data = _read_json(OWNER_ALERT, None)
+        if not isinstance(data, dict) or reason not in (data.get("open") or {}):
+            return False
+        data["open"].pop(reason, None)
+        _write_json_atomic(OWNER_ALERT, data)
+        return True
+    finally:
+        lk.close()
+
+# Тревоги, найденные при записи апдейтов. Шлем после commit, чтобы не держать базу на время сетевого запроса.
+PENDING_ALERTS = []   # (reason, detail) или (reason, None) = снять тревогу
+
+def flush_pending_alerts():
+    while PENDING_ALERTS:
+        reason, detail = PENDING_ALERTS.pop(0)
         try:
-            Api(token, allow_send=True).call("sendMessage", {"chat_id": chat, "text": text}, timeout=30)
-            sent = True
-            data["sent"][reason] = {"ts": now, "msk": msk(now)}
-        except Exception as e:
-            err = type(e).__name__
-    data["open"][reason]["last_try"] = "sent" if sent else err
-    _write_json_atomic(OWNER_ALERT, data)
-    return sent, err
+            if detail is None: clear_owner_alert(reason)
+            else: notify_owner(reason, detail)
+        except Exception:
+            pass
 
 def drop_conflicting_webhook(api, lg):
     """Long polling cannot run while a webhook is set (409). Drop it, keep pending updates, tell Vika once."""
@@ -287,18 +334,71 @@ def store_update(c, u):
                   (e.get("date", now), msk(e.get("date", now)), k, ch["id"], f"{uname(e.get('from'))}: {(e.get('old_chat_member') or {}).get('status')} -> {st} ({uname((e.get('new_chat_member') or {}).get('user'))})", json.dumps(e, ensure_ascii=False)))
     elif "business_connection" in u:
         b = u["business_connection"]; own = b.get("user") or {}; upsert_user(c, own, b.get("date", now))
-        rights = b.get("rights") or ({"can_reply": b.get("can_reply")} if "can_reply" in b else {})
-        c.execute("INSERT INTO business_connections(id,owner_user_id,owner_name,can_reply,is_enabled,rights,updated) VALUES(?,?,?,?,?,?,?) "
-                  "ON CONFLICT(id) DO UPDATE SET owner_user_id=excluded.owner_user_id,owner_name=excluded.owner_name,can_reply=excluded.can_reply,is_enabled=excluded.is_enabled,rights=excluded.rights,updated=excluded.updated",
-                  (b["id"], own.get("id"), uname(own), int(bool(b.get("can_reply") or rights.get("can_reply"))), int(bool(b.get("is_enabled"))), json.dumps(rights), now))
+        rights = upsert_business_connection(c, b, now)
         c.execute("INSERT INTO events(ts,ts_msk,kind,chat_id,summary,raw) VALUES(?,?,?,?,?,?)",
                   (now, msk(now), "business_connection", b.get("user_chat_id"), f"owner={uname(own)} enabled={b.get('is_enabled')} rights={json.dumps(rights)}", json.dumps(b, ensure_ascii=False)))
+        if b.get("is_enabled"):
+            PENDING_ALERTS.append(("business-off", None))
+        else:
+            PENDING_ALERTS.append(("business-off", "Бот-читатель отключен от Telegram Business (Chat automation). Личные чаты больше не собираются, отправка от имени Вики не работает. Подключи бота снова в настройках Telegram: Telegram для бизнеса, чат-боты."))
     elif "deleted_business_messages" in u:
         d = u["deleted_business_messages"]; ch = d["chat"]; upsert_chat(c, ch, now, 1)
         for mid in d.get("message_ids", []): c.execute("UPDATE messages SET deleted=1 WHERE chat_id=? AND message_id=?", (ch["id"], mid))
         c.execute("INSERT INTO events(ts,ts_msk,kind,chat_id,summary,raw) VALUES(?,?,?,?,?,?)", (now, msk(now), "deleted_business_messages", ch["id"], f"ids={d.get('message_ids')}", json.dumps(d, ensure_ascii=False)))
 
+def upsert_business_connection(c, b, now):
+    """Строка подключения из события business_connection или из ответа getBusinessConnection. Возвращает rights."""
+    own = b.get("user") or {}
+    rights = b.get("rights") or ({"can_reply": b.get("can_reply")} if "can_reply" in b else {})
+    c.execute("INSERT INTO business_connections(id,owner_user_id,owner_name,can_reply,is_enabled,rights,updated) VALUES(?,?,?,?,?,?,?) "
+              "ON CONFLICT(id) DO UPDATE SET owner_user_id=excluded.owner_user_id,owner_name=excluded.owner_name,can_reply=excluded.can_reply,is_enabled=excluded.is_enabled,rights=excluded.rights,updated=excluded.updated",
+              (b["id"], own.get("id"), uname(own), int(bool(b.get("can_reply") or rights.get("can_reply"))), int(bool(b.get("is_enabled"))), json.dumps(rights), now))
+    return rights
+
+def batch_business_ids(ups):
+    out = set()
+    for u in ups:
+        for k in ("business_message", "edited_business_message"):
+            m = u.get(k)
+            if isinstance(m, dict) and m.get("business_connection_id"):
+                out.add(m["business_connection_id"])
+    return out
+
+def learn_business_connections(api, c, lg, tried, ids=None):
+    """Владелец business-подключения, если события business_connection в базе нет: бота подключили до сборщика,
+    или событие забрал другой читатель (409). Без этой строки owners() узнает Вику только по имени, а имя может
+    взять кто угодно. Только чтение (getBusinessConnection), один запрос на каждый новый id за жизнь процесса."""
+    if ids is None:
+        ids = {r["b"] for r in c.execute("SELECT DISTINCT business_connection_id b FROM messages WHERE business_connection_id IS NOT NULL")}
+    known = {r["id"] for r in c.execute("SELECT id FROM business_connections")}
+    for bid in sorted(set(ids) - known - tried)[:5]:
+        tried.add(bid)
+        try:
+            b = api.call("getBusinessConnection", {"business_connection_id": bid}, timeout=30)
+        except Exception as e:   # ApiError или сеть: попробуем снова после перезапуска сборщика
+            lg.info("getBusinessConnection failed: %s", e)
+            continue
+        if not isinstance(b, dict) or not b.get("id"):
+            continue
+        now = int(time.time())
+        with c:
+            upsert_user(c, b.get("user") or {}, now)
+            upsert_business_connection(c, b, now)
+        lg.info("business connection learned via getBusinessConnection, enabled=%s", b.get("is_enabled"))
+
 # ---------------- collector ----------------
+TOKEN_DEAD = (401, 404)        # Telegram не принимает токен: отозван, перевыпущен или испорчен
+CONFLICT_ALERT_AFTER = 600     # 409 дольше 10 минут: бота опрашивает кто-то еще, сообщения делятся и теряются
+
+def token_rejected(lg, e):
+    """Старым токеном дальше ходить бессмысленно. Выходим с кодом 3: супервизор перезапустит сборщик с паузой,
+    новый процесс прочитает ключ заново (env или файл секретов box_env.py)."""
+    lg.error("token rejected by Telegram (%s), exit so the supervisor restarts with a fresh token", e.code)
+    notify_owner("token-401", f"Telegram не принимает токен бота-читателя (код {e.code}), чаты не собираются. "
+                 "Скорее всего токен перевыпущен в BotFather. Положи новый токен в секреты Grok и выполни в любой сессии агента "
+                 "bash /workspace/shared-tools/tg_ensure.sh, сборщик подхватит его сам.")
+    sys.exit(3)
+
 def collector():
     token = os.environ.get(TOKEN_ENV)
     if not token: sys.exit(f"ERROR: env {TOKEN_ENV} is not set")
@@ -308,15 +408,32 @@ def collector():
     except BlockingIOError: sys.exit("ALREADY_RUNNING: another collector holds the lock")
     lockf.write(str(os.getpid())); lockf.flush()
     lg = setup_log(); api = Api(token); c = open_db()
-    me = api.call("getMe"); lg.info("collector started pid=%s bot=@%s", os.getpid(), me.get("username"))
+    try:
+        me = api.call("getMe")
+    except ApiError as e:
+        lg.error("getMe failed: %s", e)
+        if e.code in TOKEN_DEAD: token_rejected(lg, e)
+        sys.exit(4)
+    except Exception as e:   # сеть или прокси: выходим, супервизор повторит с паузой
+        lg.error("getMe failed: %s", e); sys.exit(4)
+    lg.info("collector started pid=%s bot=@%s", os.getpid(), me.get("username"))
+    clear_owner_alert("token-401")
     meta_set(c, "bot_username", me.get("username")); meta_set(c, "collector_started", int(time.time())); meta_set(c, "collector_pid", os.getpid()); c.commit()
     drop_conflicting_webhook(api, lg)
+    biz_tried = set()
+    try: learn_business_connections(api, c, lg, biz_tried)
+    except Exception as e: lg.error("learn business connections failed: %s", e)
     offset = int(meta_get(c, "offset", 0) or 0); fails = 0; first = True
+    conflict_since, conflict_alerted = None, False
     while True:
         try:
             params = {"timeout": 0 if first else 50, "allowed_updates": ALLOWED}; first = False
             if offset: params["offset"] = offset
             ups = api.call("getUpdates", params, timeout=70); fails = 0
+            if conflict_since is not None:
+                lg.info("409 conflict is over after %ss", int(time.time() - conflict_since))
+                conflict_since, conflict_alerted = None, False
+                clear_owner_alert("conflict-409")
             now = int(time.time())
             if ups:
                 with c:
@@ -330,6 +447,11 @@ def collector():
                         meta_set(c, "last_error", f"{msk(now)} store failed, offset not moved"); meta_set(c, "last_error_ts", now)
                 incomplete = advanced is None or advanced != int(ups[-1]["update_id"]) + 1
                 lg.info("stored batch offset=%s incomplete=%s", offset, incomplete)
+                flush_pending_alerts()
+                new_biz = batch_business_ids(ups)
+                if new_biz:
+                    try: learn_business_connections(api, c, lg, biz_tried, new_biz)
+                    except Exception as e: lg.error("learn business connections failed: %s", e)
                 if incomplete:
                     fails += 1
                     time.sleep(min(5 * fails, 60))
@@ -338,8 +460,17 @@ def collector():
         except ApiError as e:
             fails += 1; lg.error("api error %s", e)
             meta_set(c, "last_error", f"{msk(int(time.time()))} {e}"); meta_set(c, "last_error_ts", int(time.time())); c.commit()
+            if e.code in TOKEN_DEAD:
+                token_rejected(lg, e)
             if e.code == 409:
                 drop_conflicting_webhook(api, lg)
+                if conflict_since is None:
+                    conflict_since = time.time()
+                elif not conflict_alerted and time.time() - conflict_since >= CONFLICT_ALERT_AFTER:
+                    conflict_alerted = True
+                    notify_owner("conflict-409", f"Бота-читателя опрашивает кто-то еще (409 Conflict) уже {int((time.time() - conflict_since) // 60)} мин. "
+                                 "Сообщения делятся между двумя читателями, часть не попадает в базу. Вероятно, работает старый читатель Евы "
+                                 "(tg_business_reader.py) с тем же токеном. Надежное решение: перевыпустить токен в BotFather и положить новый только на бокс.")
             time.sleep(min(e.retry or (5 * fails), 60) if e.code != 409 else 5)
         except Exception as e:
             fails += 1; lg.error("poll failed: %s", e); time.sleep(min(5 * fails, 60))
@@ -364,8 +495,14 @@ def find_chats(c, q):
     return exact or [r for r in rows if ql in (r["title"] or "").lower() or ql in (r["username"] or "").lower()]
 
 def owners(c):
-    ids = {r["owner_user_id"] for r in c.execute("SELECT owner_user_id FROM business_connections")}
-    # fallback while business_connection event is not yet collected: Vika's own account by sender name
+    """Telegram id Вики. Надежно: владелец business-подключения, затем личный чат для тревог (TG_ALERT_CHAT_ID:
+    у личного чата id совпадает с id человека). Имя - только если нет ни того, ни другого: имя может взять кто угодно."""
+    ids = {r["owner_user_id"] for r in c.execute("SELECT owner_user_id FROM business_connections") if r["owner_user_id"]}
+    if ids:
+        return ids
+    chat = alert_chat_id()
+    if chat and chat > 0:
+        return {chat}
     for r in c.execute("SELECT DISTINCT sender_id FROM messages WHERE sender_id IS NOT NULL AND (sender_name LIKE '%Виктория Уткина%' OR sender_name LIKE '%Vicky Duck%' OR sender_name LIKE '%Vikky Duck%')"):
         ids.add(r["sender_id"])
     return ids
@@ -495,6 +632,13 @@ def _print_poll_alert():
             print("ALERT owner:", line)
     else:
         print("owner_alert: нет")
+    st = _read_json(os.path.join(STATE, "memory-drive-status.json"), {})
+    if st.get("ok") is True:
+        print(f"memory-drive: OK {st.get('ts', '')}" + (f", не влезло в таблицу: {st['dropped']}" if st.get("dropped") else ""))
+    elif st.get("error") == "no token":
+        print("memory-drive: нет ключа Google, таблица памяти не обновляется")
+    elif st:
+        print(f"ALERT memory-drive: таблица памяти не обновляется: {str(st.get('error'))[:160]}")
 
 # ---------------- allowlist and triage (read-only, no getUpdates) ----------------
 ALLOWLIST_PATH = os.environ.get("TG_BOT_ALLOWLIST") or os.path.join(STATE, "tg_allowlist.json")
@@ -747,12 +891,14 @@ MEMORY_TEXT_MAX = 400
 MEMORY_SHEET_ID = "1jkuAnTj9mkPovlegRj2ME0COzCEQx9Ow2OD18q5Mo4Y"
 MEMORY_SHEET_URL = "https://docs.google.com/spreadsheets/d/1jkuAnTj9mkPovlegRj2ME0COzCEQx9Ow2OD18q5Mo4Y/edit"
 MEMORY_SHEET_TAB = "память"
+MEMORY_SHEET_ROWS = 200   # диапазон A1:G200 вместе с заголовком. Sheets отклоняет запись, если строк больше диапазона
+MEMORY_HEADER = ["id", "ts", "by", "scope", "status", "text", "done_ts"]
 
 def memory_drive_token():
     env = (os.environ.get("GDRIVE_ACCESS_TOKEN") or "").strip()
     if env:
         return env
-    for path in ("/home/box/.secrets/gdrive_token", os.path.join(STATE, "gdrive_token")):
+    for path in (os.environ.get("TG_GDRIVE_TOKEN_FILE") or "/home/box/.secrets/gdrive_token", os.path.join(STATE, "gdrive_token")):
         try:
             token = open(path, encoding="utf-8").read().strip()
         except OSError:
@@ -771,12 +917,8 @@ def memory_drive_push(items):
         except OSError:
             pass
         return False, "no token"
-    rows = [["id", "ts", "by", "scope", "status", "text", "done_ts"]]
-    for it in items:
-        rows.append([it.get("id"), it.get("ts") or "", it.get("by") or "", it.get("scope") or "", it.get("status") or "", it.get("text") or "", it.get("done_ts") or ""])
-    while len(rows) < 201:
-        rows.append(["", "", "", "", "", "", ""])
-    range_ = urllib.parse.quote(f"'{MEMORY_SHEET_TAB}'!A1:G200")
+    rows, dropped = memory_sheet_rows(items)
+    range_ = urllib.parse.quote(f"'{MEMORY_SHEET_TAB}'!A1:G{MEMORY_SHEET_ROWS}")
     url = f"https://sheets.googleapis.com/v4/spreadsheets/{MEMORY_SHEET_ID}/values/{range_}?valueInputOption=RAW"
     req = urllib.request.Request(url, data=json.dumps({"values": rows, "majorDimension": "ROWS"}).encode("utf-8"), method="PUT",
                                  headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
@@ -791,10 +933,32 @@ def memory_drive_push(items):
             pass
         return False, err
     try:
-        json.dump({"ok": True, "rows": len(items), "url": MEMORY_SHEET_URL, "ts": msk(int(time.time()))}, open(status_path, "w", encoding="utf-8"))
+        json.dump({"ok": True, "rows": len(items) - dropped, "dropped": dropped, "url": MEMORY_SHEET_URL, "ts": msk(int(time.time()))}, open(status_path, "w", encoding="utf-8"))
     except OSError:
         pass
     return True, ""
+
+def memory_sheet_rows(items):
+    """Ровно MEMORY_SHEET_ROWS строк: заголовок, записи, пустые строки до конца (затирают старое).
+    Если записей больше, чем влезает: все открытые (при переполнении - самые новые), остаток места - самым новым закрытым.
+    Возвращает (rows, сколько записей не попало в таблицу). Локальный файл памяти не меняется."""
+    cap = MEMORY_SHEET_ROWS - 1
+    def num(it):
+        try: return int(it.get("id") or 0)
+        except (TypeError, ValueError): return 0
+    opened = [it for it in items if it.get("status") == "open"]
+    closed = [it for it in items if it.get("status") != "open"]
+    keep = opened[-cap:]
+    room = cap - len(keep)
+    if room > 0:
+        keep += closed[-room:]
+    keep.sort(key=num)
+    rows = [list(MEMORY_HEADER)]
+    for it in keep:
+        rows.append([it.get("id"), it.get("ts") or "", it.get("by") or "", it.get("scope") or "", it.get("status") or "", it.get("text") or "", it.get("done_ts") or ""])
+    while len(rows) < MEMORY_SHEET_ROWS:
+        rows.append([""] * len(MEMORY_HEADER))
+    return rows, len(items) - len(keep)
 
 def memory_load():
     items = []
@@ -1123,6 +1287,11 @@ OUTBOX = os.path.join(STATE, "tg_outbox"); SENT_LOG = os.path.join(LOGS, "tg_sen
 def _sha(t): 
     import hashlib; return hashlib.sha256(t.encode("utf-8")).hexdigest()
 def _biz_id(c):
+    """Действующее business-подключение. После переподключения бота у него новый id, а старые сообщения хранят старый,
+    поэтому сначала таблица подключений (включенное и самое свежее), и только если она пуста - последнее сообщение."""
+    r = c.execute("SELECT id FROM business_connections ORDER BY is_enabled DESC, updated DESC LIMIT 1").fetchone()
+    if r and r["id"]:
+        return r["id"]
     r = c.execute("SELECT business_connection_id b, MAX(ts) t FROM messages WHERE business_connection_id IS NOT NULL").fetchone()
     return r["b"] if r and r["b"] else None
 def _resolve_send_chat(c, spec):
@@ -1250,6 +1419,10 @@ def cmd_send_approved(a):
     print(f"SENT ({_who_line(mode)}) draft {d['draft_id']} to chat {d['chat_id']} message_id={d['message_id']} at {now}")
 
 def cmd_alert_owner(a):
+    if a.clear:
+        print("CLEARED" if clear_owner_alert(a.reason) else "NONE")
+        return
+    if not a.detail: sys.exit("ERROR: --detail is required (or --clear)")
     sent, err = notify_owner(a.reason, a.detail)
     print(f"{'SENT' if sent else 'NOT_SENT'}: {err or 'ok'}")
 
@@ -1270,7 +1443,8 @@ def main():
     sp.add_parser("bizconn")
     x = sp.add_parser("send-draft"); x.add_argument("--chat", required=True); x.add_argument("--text-file", required=True); x.add_argument("--by", required=True)
     x = sp.add_parser("send-approved", help="ТОЛЬКО КЛЕО после явного да Вики"); x.add_argument("--draft", required=True); x.add_argument("--approval", required=True); x.add_argument("--dry-run", action="store_true")
-    x = sp.add_parser("alert-owner", help="служебный сигнал Вике, не клиентское сообщение"); x.add_argument("--reason", required=True); x.add_argument("--detail", required=True)
+    x = sp.add_parser("alert-owner", help="служебный сигнал Вике, не клиентское сообщение"); x.add_argument("--reason", required=True); x.add_argument("--detail")
+    x.add_argument("--clear", action="store_true", help="причина прошла: убрать тревогу из открытых")
     x = sp.add_parser("memory"); ms = x.add_subparsers(dest="mem_cmd", required=True)
     a1 = ms.add_parser("add"); a1.add_argument("--by", required=True); a1.add_argument("--text", required=True); a1.add_argument("--scope", help="кому видно, по умолчанию автор"); a1.add_argument("--all", action="store_true", help="видно всем ботам")
     d1 = ms.add_parser("done"); d1.add_argument("--id", required=True, type=int)

@@ -33,8 +33,60 @@ def pwd():
     return p
 
 
+# Outlook и Exchange пишут в приглашениях TZID в формате Windows. ZoneInfo таких имен не знает.
+WINDOWS_TZ = {
+    "russian standard time": "Europe/Moscow", "russia time zone 3": "Europe/Samara",
+    "kaliningrad standard time": "Europe/Kaliningrad", "ekaterinburg standard time": "Asia/Yekaterinburg",
+    "n. central asia standard time": "Asia/Novosibirsk", "north asia standard time": "Asia/Krasnoyarsk",
+    "north asia east standard time": "Asia/Irkutsk", "yakutsk standard time": "Asia/Yakutsk",
+    "vladivostok standard time": "Asia/Vladivostok", "belarus standard time": "Europe/Minsk",
+    "fle standard time": "Europe/Kiev", "e. europe standard time": "Europe/Chisinau", "gtb standard time": "Europe/Bucharest",
+    "w. europe standard time": "Europe/Berlin", "central europe standard time": "Europe/Budapest",
+    "central european standard time": "Europe/Warsaw", "romance standard time": "Europe/Paris",
+    "gmt standard time": "Europe/London", "greenwich standard time": "Atlantic/Reykjavik",
+    "utc": "UTC", "coordinated universal time": "UTC", "turkey standard time": "Europe/Istanbul",
+    "israel standard time": "Asia/Jerusalem", "arabian standard time": "Asia/Dubai",
+    "georgian standard time": "Asia/Tbilisi", "caucasus standard time": "Asia/Yerevan",
+    "azerbaijan standard time": "Asia/Baku", "central asia standard time": "Asia/Almaty",
+    "west asia standard time": "Asia/Tashkent", "india standard time": "Asia/Kolkata",
+    "se asia standard time": "Asia/Bangkok", "china standard time": "Asia/Shanghai",
+    "singapore standard time": "Asia/Singapore", "tokyo standard time": "Asia/Tokyo",
+    "eastern standard time": "America/New_York", "central standard time": "America/Chicago",
+    "mountain standard time": "America/Denver", "pacific standard time": "America/Los_Angeles",
+}
+_TZ_CACHE = {}
+UNKNOWN_TZ = set()
+
+
+def _resolve_tz(name):
+    n = (name or "").strip().strip('"').strip()
+    cands = [n, WINDOWS_TZ.get(n.lower())]
+    m = re.search(r"([A-Za-z]+/[A-Za-z_+\-]+(?:/[A-Za-z_+\-]+)?)$", n)   # /vendor.org/Europe/Moscow
+    if m:
+        cands.append(m.group(1))
+    for cnd in cands:
+        if not cnd:
+            continue
+        try:
+            return ZoneInfo(cnd)
+        except Exception:
+            pass
+    m = re.search(r"(?:UTC|GMT)\s*([+-])(\d{1,2})(?::?(\d{2}))?", n)   # "(UTC+03:00) Moscow, St. Petersburg"
+    if m:
+        sign = 1 if m.group(1) == "+" else -1
+        return timezone(sign * timedelta(hours=int(m.group(2)), minutes=int(m.group(3) or 0)))
+    if n not in UNKNOWN_TZ:
+        UNKNOWN_TZ.add(n)
+        print(f"WARNING: unknown TZID {n[:60]!r}, using {DEFAULT_TZ}", file=sys.stderr)
+    return ZoneInfo(DEFAULT_TZ)
+
+
 def tzinfo(name=None):
-    return ZoneInfo(name or DEFAULT_TZ)
+    """Часовой пояс по TZID. Неизвестное имя больше не роняет весь list: Windows-имена переводятся, остальное - Москва."""
+    key = name or DEFAULT_TZ
+    if key not in _TZ_CACHE:
+        _TZ_CACHE[key] = _resolve_tz(key)
+    return _TZ_CACHE[key]
 
 
 def local(tag):
@@ -353,6 +405,45 @@ def normalize_attendees(emails):
     return out
 
 
+def _split_prop(line):
+    """NAME;P1=V1;P2="a:b;c":value -> (NAME, {P1: V1, P2: '"a:b;c"'}, value).
+    Значение параметра в кавычках может содержать : и ; (Outlook: TZID="(UTC+03:00) Moscow, St. Petersburg")."""
+    i, inq = 0, False
+    while i < len(line):
+        ch = line[i]
+        if ch == '"':
+            inq = not inq
+        elif ch == ":" and not inq:
+            break
+        i += 1
+    left, right = line[:i], line[i + 1:]
+    parts, cur, inq = [], "", False
+    for ch in left:
+        if ch == '"':
+            inq = not inq
+        if ch == ";" and not inq:
+            parts.append(cur); cur = ""
+        else:
+            cur += ch
+    parts.append(cur)
+    params = {}
+    for item in parts[1:]:
+        if "=" in item:
+            k, _, v = item.partition("=")
+            params[k.upper()] = v
+    return parts[0].upper(), params, right
+
+
+def parse_duration(s):
+    """ISO 8601 DURATION из ICS (P1D, PT1H30M, P2W) -> timedelta или None."""
+    m = re.fullmatch(r"([+-])?P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?", (s or "").strip())
+    if not m:
+        return None
+    w, d, h, mi, se = (int(x or 0) for x in m.groups()[1:])
+    td = timedelta(weeks=w, days=d, hours=h, minutes=mi, seconds=se)
+    return -td if m.group(1) == "-" else td
+
+
 def parse_vevents(ics):
     text_ics = unfold_ics(ics)
     events = []
@@ -363,22 +454,34 @@ def parse_vevents(ics):
         params = {}
         attendees = []
         organizer = None
+        exdates, rdates = [], []
+        depth = 0   # вложенные блоки (VALARM): их DESCRIPTION и прочее не должны затирать поля события
         for line in body.split("\n"):
             if not line or ":" not in line:
                 continue
-            left, _, right = line.partition(":")
-            name, *prest = left.split(";")
-            name = name.upper()
-            p = {}
-            for item in prest:
-                if "=" in item:
-                    k, _, v = item.partition("=")
-                    p[k.upper()] = v
+            name, p, right = _split_prop(line)
+            if name == "BEGIN":
+                depth += 1
+                continue
+            if name == "END":
+                depth = max(0, depth - 1)
+                continue
+            if depth:
+                continue
             if name == "ATTENDEE":
                 attendees.append(_person(right, p))
                 continue
             if name == "ORGANIZER":
                 organizer = _person(right, p)
+                continue
+            if name in ("EXDATE", "RDATE"):   # могут повторяться, в строке несколько дат через запятую
+                for v in right.split(","):
+                    v = v.strip()
+                    if v and "/" not in v:   # RDATE;VALUE=PERIOD не поддерживаем
+                        try:
+                            (exdates if name == "EXDATE" else rdates).append(parse_ics_dt(v, p))
+                        except ValueError:
+                            pass
                 continue
             props[name] = right
             params[name] = p
@@ -391,15 +494,248 @@ def parse_vevents(ics):
             "end": None,
             "organizer": organizer,
             "attendees": attendees,
+            "status": props.get("STATUS", "").strip().upper(),
+            "rrule": props.get("RRULE", "").strip(),
+            "exdates": exdates,
+            "rdates": rdates,
+            "recurrence_id": None,
         }
-        if "DTSTART" in props:
-            ev["start"] = parse_ics_dt(props["DTSTART"], params.get("DTSTART") or {})
-        if "DTEND" in props:
-            ev["end"] = parse_ics_dt(props["DTEND"], params.get("DTEND") or {})
-        elif ev["start"] is not None and "DURATION" in props:
-            ev["end"] = ev["start"]  # duration rarely needed; list still shows start
+        try:   # одно битое событие не должно ронять весь список
+            if "DTSTART" in props:
+                ev["start"] = parse_ics_dt(props["DTSTART"], params.get("DTSTART") or {})
+            if "RECURRENCE-ID" in props:
+                ev["recurrence_id"] = parse_ics_dt(props["RECURRENCE-ID"], params.get("RECURRENCE-ID") or {})
+            if "DTEND" in props:
+                ev["end"] = parse_ics_dt(props["DTEND"], params.get("DTEND") or {})
+            elif ev["start"] is not None:
+                dur = parse_duration(props.get("DURATION"))
+                if dur is not None:
+                    ev["end"] = ev["start"] + dur
+                elif not isinstance(ev["start"], datetime):
+                    ev["end"] = ev["start"] + timedelta(days=1)   # событие на день без DTEND длится один день
+        except (ValueError, OverflowError) as e:
+            print(f"WARNING: skipped event {ev['uid'][:40]!r} {ev['summary'][:40]!r}: bad date ({e})", file=sys.stderr)
+            continue
         events.append(ev)
     return events
+
+
+# ---------------- повторяющиеся события (RRULE) ----------------
+WEEKDAYS = {"MO": 0, "TU": 1, "WE": 2, "TH": 3, "FR": 4, "SA": 5, "SU": 6}
+RRULE_MAX_STEPS = 50000
+
+
+def parse_rrule(s):
+    r = {}
+    for part in (s or "").split(";"):
+        if "=" in part:
+            k, _, v = part.partition("=")
+            r[k.strip().upper()] = v.strip().upper()
+    return r
+
+
+def _ints(v):
+    out = []
+    for x in (v or "").split(","):
+        x = x.strip()
+        if re.fullmatch(r"[+-]?\d{1,3}", x):
+            out.append(int(x))
+    return out
+
+
+def _bydays(v):
+    out = []
+    for x in (v or "").split(","):
+        m = re.fullmatch(r"([+-]?\d{1,2})?(MO|TU|WE|TH|FR|SA|SU)", x.strip())
+        if m:
+            out.append((int(m.group(1)) if m.group(1) else None, WEEKDAYS[m.group(2)]))
+    return out
+
+
+def _month_len(y, m):
+    nxt = date(y + (m == 12), m % 12 + 1, 1)
+    return (nxt - timedelta(days=1)).day
+
+
+def _weekdays_in(first, last, wd, n):
+    """Дни недели wd между датами first..last. n=None - все, n>0 - n-й, n<0 - n-й с конца."""
+    d = first + timedelta(days=(wd - first.weekday()) % 7)
+    days = []
+    while d <= last:
+        days.append(d)
+        d += timedelta(days=7)
+    if n is None:
+        return days
+    i = n - 1 if n > 0 else n
+    return [days[i]] if -len(days) <= i < len(days) else []
+
+
+def _month_candidates(y, m, rule, d0):
+    n_days = _month_len(y, m)
+    first, last = date(y, m, 1), date(y, m, n_days)
+    bymd, byday = _ints(rule.get("BYMONTHDAY")), _bydays(rule.get("BYDAY"))
+    if bymd:
+        days = sorted({date(y, m, md if md > 0 else n_days + md + 1) for md in bymd if 1 <= (md if md > 0 else n_days + md + 1) <= n_days})
+        if byday:
+            wds = {wd for _, wd in byday}
+            days = [d for d in days if d.weekday() in wds]
+        return days
+    if byday:
+        return sorted({d for n, wd in byday for d in _weekdays_in(first, last, wd, n)})
+    return [date(y, m, d0.day)] if d0.day <= n_days else []   # 31 число в коротком месяце пропускается (RFC 5545)
+
+
+def rrule_dates(d0, rule, cap):
+    """Даты повторений по RRULE, по возрастанию, от d0 (дата DTSTART) до cap включительно. COUNT считается здесь.
+    Поддержано: FREQ DAILY, WEEKLY, MONTHLY, YEARLY, INTERVAL, COUNT, BYDAY (с номером для MONTHLY и YEARLY),
+    BYMONTHDAY, BYMONTH, BYSETPOS, WKST. UNTIL проверяет вызывающий. Другое правило - ValueError."""
+    freq = rule.get("FREQ")
+    unsupported = {"BYHOUR", "BYMINUTE", "BYSECOND", "BYWEEKNO", "BYYEARDAY"} & set(rule)
+    if freq not in ("DAILY", "WEEKLY", "MONTHLY", "YEARLY") or unsupported:
+        raise ValueError(f"RRULE not supported: FREQ={freq} {' '.join(sorted(unsupported))}".strip())
+    interval = max(1, int(rule.get("INTERVAL") or 1))
+    count = int(rule["COUNT"]) if (rule.get("COUNT") or "").isdigit() else None
+    bymonth = set(_ints(rule.get("BYMONTH")))
+    setpos = _ints(rule.get("BYSETPOS"))
+    wkst = WEEKDAYS.get(rule.get("WKST") or "MO", 0)
+    byday = _bydays(rule.get("BYDAY"))
+    yielded = 0
+    yield d0   # DTSTART всегда первое повторение и входит в COUNT
+    yielded += 1
+    if count is not None and yielded >= count:
+        return
+    week0 = d0 - timedelta(days=(d0.weekday() - wkst) % 7)
+    for k in range(RRULE_MAX_STEPS):
+        if freq == "DAILY":
+            day = d0 + timedelta(days=k * interval)
+            if day > cap:
+                return
+            cands = [day]
+            if byday and day.weekday() not in {wd for _, wd in byday}:
+                cands = []
+            bymd = _ints(rule.get("BYMONTHDAY"))
+            if bymd and cands:
+                n_days = _month_len(day.year, day.month)
+                if not any(day.day == (md if md > 0 else n_days + md + 1) for md in bymd):
+                    cands = []
+        elif freq == "WEEKLY":
+            ws = week0 + timedelta(days=7 * interval * k)
+            if ws > cap:
+                return
+            wds = [wd for _, wd in byday] or [d0.weekday()]
+            cands = sorted({ws + timedelta(days=(wd - wkst) % 7) for wd in wds})
+        elif freq == "MONTHLY":
+            t = d0.year * 12 + d0.month - 1 + k * interval
+            y, m = t // 12, t % 12 + 1
+            if date(y, m, 1) > cap:
+                return
+            cands = _month_candidates(y, m, rule, d0)
+        else:   # YEARLY
+            y = d0.year + k * interval
+            if date(y, 1, 1) > cap:
+                return
+            months = sorted(bymonth) or [d0.month]
+            if not rule.get("BYMONTH") and byday and not rule.get("BYMONTHDAY"):
+                cands = sorted({d for n, wd in byday for d in _weekdays_in(date(y, 1, 1), date(y, 12, 31), wd, n)})   # 20MO = 20-й понедельник года
+            else:
+                cands = sorted({d for mm in months for d in _month_candidates(y, mm, rule, d0)})
+        if bymonth:
+            cands = [d for d in cands if d.month in bymonth]
+        if setpos:
+            cands = sorted({cands[i - 1 if i > 0 else i] for i in setpos if -len(cands) <= (i - 1 if i > 0 else i) < len(cands)})
+        for d in cands:
+            if d <= d0:
+                continue
+            if d > cap:
+                return
+            yield d
+            yielded += 1
+            if count is not None and yielded >= count:
+                return
+
+
+def _instant(v, tz):
+    """Для сравнения повторений с EXDATE и RECURRENCE-ID: время в UTC или дата."""
+    if isinstance(v, datetime):
+        return (v if v.tzinfo else v.replace(tzinfo=tz)).astimezone(timezone.utc)
+    return v
+
+
+def _parse_until(v, start):
+    if not v:
+        return None
+    if len(v) == 8:
+        return datetime.strptime(v, "%Y%m%d").date()
+    if v.endswith("Z"):
+        return datetime.strptime(v[:15], "%Y%m%dT%H%M%S").replace(tzinfo=timezone.utc)
+    tz = start.tzinfo if isinstance(start, datetime) else tzinfo()
+    return datetime.strptime(v[:15], "%Y%m%dT%H%M%S").replace(tzinfo=tz)
+
+
+def expand_event(ev, qs, qe):
+    """Повторения события, которые пересекают окно [qs, qe). Событие без RRULE возвращается как есть.
+    Правило, которое не разобрано, - само событие с пометкой recurrence_unsupported, а не тишина."""
+    start = ev.get("start")
+    if not ev.get("rrule") or start is None:
+        return [ev]
+    rule = parse_rrule(ev["rrule"])
+    end = ev.get("end")
+    dur = (end - start) if end is not None else timedelta(0)
+    timed = isinstance(start, datetime)
+    tz = start.tzinfo if timed else tzinfo()
+    cap = (qe.astimezone(tz).date() if isinstance(qe, datetime) else qe) + timedelta(days=1)
+    until = _parse_until(rule.get("UNTIL"), start)
+    excluded = {_instant(x, tz) for x in ev.get("exdates") or []}
+    excluded_days = {x for x in excluded if not isinstance(x, datetime)}
+    out, seen = [], set()
+    def add(s):
+        key = _instant(s, tz)
+        if key in seen or key in excluded or (isinstance(s, datetime) and s.date() in excluded_days):
+            return
+        seen.add(key)
+        inst = dict(ev)
+        inst.update(start=s, end=s + dur, recurring=True, rrule="", exdates=[], rdates=[])
+        if _overlaps(inst, qs, qe):
+            out.append(inst)
+    try:
+        for d in rrule_dates(start.date() if timed else start, rule, cap):
+            s = datetime.combine(d, start.timetz()) if timed else d
+            if until is not None:
+                u = until if isinstance(until, datetime) == timed else (
+                    datetime.combine(until, time.max, tzinfo=tz) if timed else until.astimezone(tz).date())
+                if s > u:
+                    break
+            add(s)
+    except ValueError as e:
+        print(f"WARNING: {ev.get('summary', '')[:40]!r}: {e}, показано исходное событие", file=sys.stderr)
+        return [dict(ev, recurring=True, recurrence_unsupported=True)]
+    for r in ev.get("rdates") or []:
+        add(r if timed == isinstance(r, datetime) else (datetime.combine(r, start.timetz()) if timed else r.date()))
+    return out
+
+
+def expand_events(events, qs, qe):
+    """Разворачивает повторяющиеся события в окне и подставляет перенесенные или отмененные повторения (RECURRENCE-ID)."""
+    overrides = {}
+    for ev in events:
+        if ev.get("recurrence_id") is not None:
+            overrides.setdefault((ev.get("href"), ev.get("uid")), []).append(ev)
+    out = []
+    for ev in events:
+        if ev.get("recurrence_id") is not None:
+            continue
+        key = (ev.get("href"), ev.get("uid"))
+        if ev.get("rrule"):
+            tz = ev["start"].tzinfo if isinstance(ev.get("start"), datetime) else tzinfo()
+            moved = {_instant(o["recurrence_id"], tz) for o in overrides.get(key, [])}
+            out += [i for i in expand_event(ev, qs, qe) if i.get("recurrence_unsupported") or _instant(i["start"], tz) not in moved]
+        else:
+            out.append(ev)
+    for group in overrides.values():
+        for o in group:
+            if o.get("status") != "CANCELLED":
+                out.append(dict(o, recurring=True))
+    return out
 
 
 def fmt_dt(v, as_tz=DEFAULT_TZ):
@@ -481,6 +817,9 @@ def report_events(cal_href, start, end):
             ev["href"] = href
             ev["etag"] = etag
             out.append(ev)
+    # Сервер отдает повторяющуюся серию целиком: DTSTART первой встречи, RRULE и переносы отдельными VEVENT.
+    # Раньше фильтр ниже смотрел только на первую встречу серии и выбрасывал всю серию.
+    out = expand_events(out, start, end)
     def sort_key(e):
         s = e.get("start")
         if s is None:
@@ -491,7 +830,7 @@ def report_events(cal_href, start, end):
             return s.replace(tzinfo=tzinfo())
         return s.astimezone(timezone.utc)
     out.sort(key=sort_key)
-    return [e for e in out if _overlaps(e, start, end)]
+    return [e for e in out if e.get("recurrence_unsupported") or _overlaps(e, start, end)]
 
 
 def _as_aware(v, end=False):
@@ -533,6 +872,8 @@ def event_json(ev):
         "location": ev.get("location") or "",
         "organizer": ev.get("organizer") or None,
         "attendees": ev.get("attendees") or [],
+        "recurring": bool(ev.get("recurring")),
+        **({"recurrence_unsupported": True} if ev.get("recurrence_unsupported") else {}),
     }
 
 
@@ -616,6 +957,10 @@ def build_ics(uid, summary, start, end, description="", location="", tzname=DEFA
 
 
 def cmd_create(a):
+    try:   # при записи пояс проверяем строго: опечатка в --tz не должна молча стать Москвой
+        ZoneInfo(a.tz)
+    except Exception:
+        sys.exit(f"ERROR: unknown --tz {a.tz!r}, use an IANA name like Europe/Moscow")
     start = parse_user_dt(a.start, a.tz)
     end = parse_user_dt(a.end, a.tz)
     if isinstance(start, date) and not isinstance(start, datetime):
@@ -761,5 +1106,6 @@ x.add_argument("--attendee", action="append", default=[], metavar="EMAIL",
 x = sp.add_parser("delete"); x.set_defaults(f=cmd_delete)
 x.add_argument("uid")
 x.add_argument("--yes", action="store_true", help="required; delete is not undoable")
-a = p.parse_args()
-a.f(a)
+if __name__ == "__main__":   # модуль можно импортировать в тестах
+    a = p.parse_args()
+    a.f(a)

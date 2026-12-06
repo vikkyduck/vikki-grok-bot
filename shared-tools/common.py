@@ -2,6 +2,11 @@
 import fcntl, json, os, sys, time, hashlib, contextlib, socket, ssl, re
 
 BASE = os.path.dirname(os.path.abspath(__file__))
+try:   # ключи из файла секретов (box_env.py) до того, как инструменты прочитают env. Нет модуля - только env, как раньше
+    if BASE not in sys.path: sys.path.insert(0, BASE)
+    import box_env; box_env.load()
+except Exception:
+    pass
 STATE = os.path.join(BASE, "state")
 LOGS = os.path.join(BASE, "logs")
 os.makedirs(STATE, exist_ok=True); os.makedirs(LOGS, exist_ok=True)

@@ -6,8 +6,8 @@
 Его сдвигает check (по показанным строкам) или явный ack после разбора. Пока курсор стоит, сигнал повторяется.
 Секрет и URL читаются из файлов внутри скрипта, нигде не печатаются и не логируются. Лог: logs/poll_loop.log, только счетчики, без текстов.
 Использование: tg_poll.py once [--force] [--test] [--per-bot N] [--dry-run]
-              tg_poll.py ack --bot ИМЯ --rowid N"""
-import argparse, fcntl, json, os, re, sys, time, urllib.request, urllib.error
+              tg_poll.py ack --bot ИМЯ --rowid N      (чаты без хозяина: --bot unowned)"""
+import argparse, fcntl, json, os, re, shlex, sys, time, urllib.request, urllib.error
 from datetime import datetime
 from types import SimpleNamespace
 
@@ -19,7 +19,9 @@ SECRETS = os.environ.get("TG_SECRETS_DIR", "/workspace/shared-data/secrets")
 POLL_LOG = os.path.join(T.LOGS, "poll_loop.log")
 BOTS_FALLBACK = ["Ника", "Варвар", "Соня", "Зоя", "Вера"]  # только если в allowlist нет ключа bots
 UNOWNED = "без хозяина"
+UNOWNED_ALIASES = ("unowned", "triage", "без-хозяина", "без_хозяина", "безхозяина")   # имя с пробелом ломает команду в оболочке
 MAX_BODY = 20000
+MEM_RESERVE = 2500   # место в теле под открытые заметки памяти, чтобы тело с памятью не выходило за MAX_BODY
 TEXT_CAP = 300
 
 def log(msg):
@@ -115,7 +117,7 @@ def build(groups, cmap, own, ure, mre, private, per_bot=0):
     ng = len([n for n in active if n not in OWN_HOOKS]) or 1
     def size_of_one(x): return len(json.dumps(x, ensure_ascii=False).encode("utf-8")) + 2
     for name, g in active.items():
-        share = (MAX_BODY - 800) if name in OWN_HOOKS else (MAX_BODY - 600 - 200 * ng) // ng
+        share = (MAX_BODY - 800 - MEM_RESERVE) if name in OWN_HOOKS else (MAX_BODY - 600 - 200 * ng - MEM_RESERVE) // ng
         rows = g["rows"][-per_bot:] if per_bot else g["rows"]
         chunks, cur, size = [], [], 0
         for r in rows:
@@ -190,6 +192,7 @@ def alert_note(res):
             prev = hooks.pop(hook, None)
             if prev and int(prev.get("count") or 0) >= ALERT_AFTER:
                 log(f"ALERT cleared hook={hook}")
+                T.clear_owner_alert("poll-" + hook)
             continue
         code = str(st if st is not None else inf)
         prev = hooks.get(hook) or {}
@@ -205,6 +208,37 @@ def alert_note(res):
                     f"Сигнал рутинам не доставляется ({hook}), уже {n} раза подряд. Курсор не сдвинут, после восстановления сообщения уйдут снова.",
                 )
     alert_save(data)
+
+MEMORY_NOTE = ("Открытые решения с прошлых разов: all - общие для всех ботов, остальное - заметки самого бота. "
+               "Новое: tg_bot.py memory add --by ИМЯ --text \"...\". Сделанное: tg_bot.py memory done --id N. Секреты и тексты чужих сообщений сюда не писать.")
+
+def _size(x):
+    return len(json.dumps(x, ensure_ascii=False).encode("utf-8"))
+
+def memory_block(names, budget):
+    """Открытые заметки для ботов сигнала в пределах budget байт: общие (scope all) один раз, а не у каждого бота,
+    затем свои заметки каждого бота, новые раньше старых. Возвращает (memory, сколько заметок не влезло)."""
+    def short(it): return {"id": it["id"], "by": it.get("by"), "text": it.get("text")}
+    groups = [("all", [it for it in T.memory_open(None, 10**6) if (it.get("scope") or "all") == "all"][-8:])]
+    groups += [(n, [it for it in T.memory_open(n, 10**6) if (it.get("scope") or "all") == n][-8:]) for n in names]
+    out, used, left = {}, 2, 0
+    for key, items in groups:
+        for it in reversed(items):
+            s = _size(short(it)) + 2 + (0 if key in out else _size(key) + 4)
+            if used + s > budget:
+                left += 1
+                continue
+            out.setdefault(key, []).insert(0, short(it)); used += s
+    return out, left
+
+def attach_memory(body, names):
+    budget = MAX_BODY - _size(body) - _size(MEMORY_NOTE) - 300
+    mem, left = memory_block(names, max(budget, 0))
+    if mem:
+        body["memory"] = mem
+        body["memory_note"] = MEMORY_NOTE
+    if left:
+        body["memory_more"] = f"еще {left} открытых заметок не влезло в сигнал: tg_bot.py memory list --bot ИМЯ"
 
 PENDING = "poll_pending.json"
 
@@ -282,15 +316,13 @@ def once(a):
             retry = {}
             for n in names:
                 rid = plan[n]["last_rids"][rnd]
-                ack[n] = {"rowid": rid, "cmd": f"tg_poll.py ack --bot {n} --rowid {rid}"}
+                ack[n] = {"rowid": rid, "cmd": f"tg_poll.py ack --bot {ack_name(n)} --rowid {rid}"}
                 cur = int(T.cursor_get(poll_cursor_name(n)).get("rowid") or 0)
                 prev = int((pend.get(n) or {}).get("rowid") or 0)
                 if prev > cur:
                     retry[n] = True
             body["ack"] = ack
             body["ack_note"] = "Курсор не сдвинут, пока разбор не закрыт (check по показанным строкам или ack). Повтор значит, что прошлый разбор не закрыт: не дублируй черновики."
-            body["memory"] = {n: [{"id": it["id"], "by": it.get("by"), "text": it.get("text")} for it in T.memory_open(n, 8)] for n in names}
-            body["memory_note"] = "Открытые решения с прошлых разов. Новое: tg_bot.py memory add --by ИМЯ --text \"...\". Сделанное: tg_bot.py memory done --id N. Секреты и тексты чужих сообщений сюда не писать."
             if retry:
                 body["retry"] = retry
             tot = max(len(plan[n]["chunks"]) for n in names)
@@ -299,6 +331,7 @@ def once(a):
                 cr = {n: plan[n]["carried"] for n in names if plan[n]["carried"] and rnd + 1 == len(plan[n]["chunks"])}
                 if cr: body["carried"] = cr; body["note"] = "остаток сообщений придет следующим циклом, ничего не потеряно"
             if a.test: body["test"] = True
+            attach_memory(body, names)   # последним: память получает только то место, что осталось до MAX_BODY
             st, inf = post(body, hook)
             res[hook] = (st, inf)
             if _is2xx(st):
@@ -321,10 +354,18 @@ def once(a):
     print(f"{'OK' if ok else 'FAIL'}: {summary} post={posts}")
     return 0 if ok else 3
 
+def ack_name(bot):
+    """Имя бота для готовой команды ack в сигнале: без пробелов и безопасно для оболочки."""
+    if bot == UNOWNED:
+        return "unowned"
+    return bot if re.fullmatch(r"[\w.-]+", bot) else shlex.quote(bot)
+
 def cmd_ack(a):
-    bot = a.bot
+    bot = (a.bot or "").strip()
     if bot in ("Варя", "варя", "varya", "Varya"):
         bot = "Варвар"
+    if bot.lower() in UNOWNED_ALIASES:
+        bot = UNOWNED
     ok, msg = commit_ack(bot, a.rowid)
     print(msg)
     return 0 if ok else 2

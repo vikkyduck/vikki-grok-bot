@@ -1,5 +1,6 @@
 Shared tools for Vika's bot team. See SKILL_TEXT.md (usage). Layout:
- yandex_mail.py, yandex_calendar.py, tg.py, tg_bot.py, tg_bot_run.sh, tg_poll.py, tg_mail_poll.py, tg_rushes_poll.py, common.py, health_check.sh, setup.sh
+ yandex_mail.py, yandex_calendar.py, tg.py, tg_bot.py, tg_bot_run.sh, tg_poll.py, tg_mail_poll.py, tg_rushes_poll.py, common.py, health_check.sh, setup.sh,
+ tg_voice.py, tg_watchdog.sh, tg_ensure.sh (автоподъем), tg_deploy.sh (ручная выкладка кода), box_env.py (файл секретов для фоновых процессов)
  state/ (drafts, locks)  logs/ (jsonl audit of drafts, sends, calendar writes)  pyenv/ (venv, recreate with setup.sh)
 
 Secrets (NOT in this folder; never print them):
@@ -20,12 +21,15 @@ Persistent volume: /workspace and /home/box are the same ext4 disk; survive rest
 Scripts automatically use the box HTTP CONNECT egress proxy (127.0.0.1:8791). Direct IMAP/SMTP TLS fails because box DNS is fake-ip (198.18.0.1).
 
 Telegram, чтение через бота @eva_reader_bot (tg_bot.py: чтение + отправка только двумя шагами с одобрением Вики):
-  Secret: env TG_EVA_READER_BOT_TOKEN (никогда не печатать, не логировать, не писать в файлы)
-  Collector: ./tg_bot_run.sh start|stop|status (supervisor с автоперезапуском, lock state/tg_collector.lock и state/tg_supervisor.lock защищают от двойного запуска, лог logs/tg_bot_collector.log без токена)
+  Secret: env TG_EVA_READER_BOT_TOKEN или файл секретов бокса /home/box/.secrets/tools.env (права 600, его пишет tg_ensure.sh через box_env.py из env сессии агента). Никогда не печатать, не логировать, не класть в git.
+  Фоновые процессы (сборщик, обход, сторож) читают ключи из этого файла при каждом запуске: новый ключ из настроек Grok доходит до них после любой рутины, без перезагрузки.
+  Collector: ./tg_bot_run.sh start|stop|status (supervisor с автоперезапуском, пауза между перезапусками 5 с, 10 с ... до 5 мин; lock state/tg_collector.lock и state/tg_supervisor.lock защищают от двойного запуска, лог logs/tg_bot_collector.log без токена)
+  Сборщик сам пишет Вике (alert-owner, не чаще раза в 6 часов на причину): токен не принят (401), бота опрашивает кто-то еще больше 10 минут (409), бот отключен от Telegram Business.
   Data: /workspace/shared-data/tg/tg.db (SQLite, права 700/600, личные переписки Вики)
   Читать: ./pyenv/bin/python tg_bot.py health | chats | read --chat X --since 2h [--limit N] | search "текст"
   Только новые сообщения с 02.12.2026, истории нет. Личные чаты только из Chat automation, группы только где бот добавлен.
-  После перезагрузки бокса: cd /workspace/shared-tools && ./tg_bot_run.sh start (нужна env с токеном). pip-пакеты для tg_bot.py не нужны, только stdlib.
+  После перезагрузки бокса и первой строкой каждой рутины: bash /workspace/shared-tools/tg_ensure.sh (поднимает сборщик, цикл обхода и сторожа, если их нет; --restart перезапускает все три). pip-пакеты для tg_bot.py не нужны, только stdlib.
+  Код на бокс выкладывается только вручную, push в GitHub сам ничего не меняет (с 06.12.2026): bash /workspace/src/vikki-grok-bot/shared-tools/tg_deploy.sh --fetch, затем --apply. Откат: bash tg_deploy.sh --rollback.
   tg.py (user-API Telethon) ждет TG_API_ID и TG_API_HASH с my.telegram.org.
   Новые команды 02.12.2026 (все только читают базу, getUpdates не вызывают):
     check --bot ИМЯ [--hours 9-19] [--peek] [--force]  новые сообщения в чатах бота с прошлой проверки, HIT/NONE, курсор в state/cursors/
