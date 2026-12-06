@@ -1,0 +1,2155 @@
+diff --git a/shared-tools/README.md b/shared-tools/README.md
+index 5209763..45d867f 100644
+--- a/shared-tools/README.md
++++ b/shared-tools/README.md
+@@ -1,5 +1,6 @@
+ Shared tools for Vika's bot team. See SKILL_TEXT.md (usage). Layout:
+- yandex_mail.py, yandex_calendar.py, tg.py, tg_bot.py, tg_bot_run.sh, tg_poll.py, tg_mail_poll.py, tg_rushes_poll.py, common.py, health_check.sh, setup.sh
++ yandex_mail.py, yandex_calendar.py, tg.py, tg_bot.py, tg_bot_run.sh, tg_poll.py, tg_mail_poll.py, tg_rushes_poll.py, common.py, health_check.sh, setup.sh,
++ tg_voice.py, tg_watchdog.sh, tg_ensure.sh (автоподъем), tg_deploy.sh (ручная выкладка кода), box_env.py (файл секретов для фоновых процессов)
+  state/ (drafts, locks)  logs/ (jsonl audit of drafts, sends, calendar writes)  pyenv/ (venv, recreate with setup.sh)
+ 
+ Secrets (NOT in this folder; never print them):
+@@ -20,12 +21,15 @@ Persistent volume: /workspace and /home/box are the same ext4 disk; survive rest
+ Scripts automatically use the box HTTP CONNECT egress proxy (127.0.0.1:8791). Direct IMAP/SMTP TLS fails because box DNS is fake-ip (198.18.0.1).
+ 
+ Telegram, чтение через бота @eva_reader_bot (tg_bot.py: чтение + отправка только двумя шагами с одобрением Вики):
+-  Secret: env TG_EVA_READER_BOT_TOKEN (никогда не печатать, не логировать, не писать в файлы)
+-  Collector: ./tg_bot_run.sh start|stop|status (supervisor с автоперезапуском, lock state/tg_collector.lock и state/tg_supervisor.lock защищают от двойного запуска, лог logs/tg_bot_collector.log без токена)
++  Secret: env TG_EVA_READER_BOT_TOKEN или файл секретов бокса /home/box/.secrets/tools.env (права 600, его пишет tg_ensure.sh через box_env.py из env сессии агента). Никогда не печатать, не логировать, не класть в git.
++  Фоновые процессы (сборщик, обход, сторож) читают ключи из этого файла при каждом запуске: новый ключ из настроек Grok доходит до них после любой рутины, без перезагрузки.
++  Collector: ./tg_bot_run.sh start|stop|status (supervisor с автоперезапуском, пауза между перезапусками 5 с, 10 с ... до 5 мин; lock state/tg_collector.lock и state/tg_supervisor.lock защищают от двойного запуска, лог logs/tg_bot_collector.log без токена)
++  Сборщик сам пишет Вике (alert-owner, не чаще раза в 6 часов на причину): токен не принят (401), бота опрашивает кто-то еще больше 10 минут (409), бот отключен от Telegram Business.
+   Data: /workspace/shared-data/tg/tg.db (SQLite, права 700/600, личные переписки Вики)
+   Читать: ./pyenv/bin/python tg_bot.py health | chats | read --chat X --since 2h [--limit N] | search "текст"
+   Только новые сообщения с 02.12.2026, истории нет. Личные чаты только из Chat automation, группы только где бот добавлен.
+-  После перезагрузки бокса: cd /workspace/shared-tools && ./tg_bot_run.sh start (нужна env с токеном). pip-пакеты для tg_bot.py не нужны, только stdlib.
++  После перезагрузки бокса и первой строкой каждой рутины: bash /workspace/shared-tools/tg_ensure.sh (поднимает сборщик, цикл обхода и сторожа, если их нет; --restart перезапускает все три). pip-пакеты для tg_bot.py не нужны, только stdlib.
++  Код на бокс выкладывается только вручную, push в GitHub сам ничего не меняет (с 06.12.2026): bash /workspace/src/vikki-grok-bot/shared-tools/tg_deploy.sh --fetch, затем --apply. Откат: bash tg_deploy.sh --rollback.
+   tg.py (user-API Telethon) ждет TG_API_ID и TG_API_HASH с my.telegram.org.
+   Новые команды 02.12.2026 (все только читают базу, getUpdates не вызывают):
+     check --bot ИМЯ [--hours 9-19] [--peek] [--force]  новые сообщения в чатах бота с прошлой проверки, HIT/NONE, курсор в state/cursors/
+diff --git a/shared-tools/SKILL_TEXT.md b/shared-tools/SKILL_TEXT.md
+index 126d832..b86799f 100644
+--- a/shared-tools/SKILL_TEXT.md
++++ b/shared-tools/SKILL_TEXT.md
+@@ -16,6 +16,7 @@
+ - `list --from YYYY-MM-DD --to YYYY-MM-DD` (оба конца включительно)
+ - `create --title "..." --start "YYYY-MM-DD HH:MM" --end "YYYY-MM-DD HH:MM" [--description] [--location] [--tz Europe/Moscow]`
+ - `delete UID --yes` — только после показа uid Вике; без --yes удаление отклоняется.
++- Повторяющиеся встречи (каждую неделю, последняя пятница месяца и так далее) `list` показывает каждым повторением в окне, с `"recurring": true`. Перенос или отмена одной встречи серии учтены. Если у встречи `"recurrence_unsupported": true`, правило повтора не разобрано: показано исходное событие, дату сверь в календаре или спроси Вику.
+ 
+ ## Telegram: tg_bot.py - основной способ читать чаты (чтение + отправка с одобрением Вики, бот @eva_reader_bot)
+ Один сборщик на box непрерывно забирает новые сообщения в базу, остальные боты только читают базу. Чтение свободное. Отправка есть, но только двумя шагами: правило - сообщения уходят только после явного да Вики на точный текст и чат, один раз; агент не может дать согласие за Вику.
+@@ -57,7 +58,7 @@
+ - Видны только новые сообщения с момента подключения бота 02.12.2026. Истории до этого нет. Пустой результат за период значит "бот ничего не получил", а не "в чате тишина", если чат не добавлен.
+ - Группы: только где бот добавлен (админом или с выключенным privacy mode). Личные чаты: только те, что Вика выбрала в Chat automation.
+ - Текст и метаданные вложений хранятся, сами файлы не скачиваются.
+-- Если health показывает FAIL или NOT_RUNNING: никого не запускай сам, напиши Клео время и текст ошибки.
++- Если health показывает FAIL или NOT_RUNNING: один раз выполни `bash /workspace/shared-tools/tg_ensure.sh` (безопасно: поднимает только то, что упало), через минуту снова `health`. Если снова FAIL - напиши Клео время и строку ошибки. Больше ничего не перезапускай, getUpdates и webhook не трогай.
+ - База содержит личные переписки: не копируй ее, не пересылай и не цитируй лишнего в чужих чатах и каналах.
+ - tg.py (user-API) пока не работает: ждет api_id и api_hash с my.telegram.org. Пока используй tg_bot.py. Для истории до 02.12 и для чатов, куда бот не добавлен, нужен tg.py или ручной экспорт от Вики.
+ 
+@@ -70,6 +71,7 @@
+ ## Если не работает
+ - Ответ NOT_LOGGED_IN / AUTH_FAILED / busy: не пытайся логиниться через браузер, не проси Вику сканировать QR на браузере. Напиши Клео: тип ошибки + время. Клео сообщит Вике одним сообщением.
+ - busy = другой сотрудник сейчас читает; повтори через минуту.
++- Голосовые долго видны как [voice] без текста: напиши Клео. Обычно после обновления бокса нет пакета расшифровки, лечится `./setup.sh`, затем `./pyenv/bin/python tg_voice.py retry-failed`.
+ - Пароли, коды, session-файлы, api_hash никогда не показывать и не копировать.
+ 
+ 
+diff --git a/shared-tools/box_env.py b/shared-tools/box_env.py
+new file mode 100644
+index 0000000..503da7e
+--- /dev/null
++++ b/shared-tools/box_env.py
+@@ -0,0 +1,128 @@
++#!/usr/bin/env python3
++"""box_env.py - ключи для фоновых процессов бокса. Значения никогда не печатаются и не логируются.
++
++Зачем. Сторож, сборщик и цикл обхода живут днями и получают ключи из env той сессии, которая их запустила.
++Если Вика сменила ключ в настройках Grok, эти процессы о нем не знают, а после перезагрузки их поднять нечем.
++Теперь tg_ensure.sh (первая строка каждой рутины) сохраняет ключи своей сессии в файл секретов,
++а инструменты при каждом запуске читают этот файл.
++
++Файл: /home/box/.secrets/tools.env (или env BOX_SECRETS_FILE), права 600, строки KEY=value, только ключи из KEYS.
++Кто главнее:
++  - в сессии агента главнее env (ее выдал Grok только что), файл только дополняет недостающее;
++  - в фоновых процессах (env BOX_SECRETS_PREFER_FILE=1, его ставит tg_ensure.sh при запуске сторожа) главнее файл,
++    потому что их собственный env устарел с момента запуска.
++
++Команды:
++  box_env.py save      env этой сессии -> файл (печатает только имена ключей)
++  box_env.py status    где какой ключ есть: env, файл, совпадают ли (без значений)
++  box_env.py has KEY   код выхода 0, если ключ есть в env или в файле
++"""
++import os, sys
++
++KEYS = (
++    "TG_EVA_READER_BOT_TOKEN", "TG_EVA_READER_BOT_ID", "TG_ALERT_CHAT_ID",
++    "YANDEX_MAIL_USER", "YANDEX_VU_APP_PASSWORD", "YANDEX_VU_CALENDAR_APP_PASSWORD",
++    "TG_API_ID", "TG_API_HASH", "KLABS_API_BASE", "KLABS_TOKEN",
++)
++DEFAULT_PATH = "/home/box/.secrets/tools.env"
++
++
++def path():
++    return os.environ.get("BOX_SECRETS_FILE") or DEFAULT_PATH
++
++
++def prefer_file():
++    return os.environ.get("BOX_SECRETS_PREFER_FILE") == "1"
++
++
++def read_file(p=None):
++    """KEY -> value из файла. Нет файла или нет прав - пустой словарь, без исключений."""
++    out = {}
++    try:
++        with open(p or path(), encoding="utf-8") as f:
++            for line in f:
++                line = line.rstrip("\n")
++                if not line.strip() or line.lstrip().startswith("#") or "=" not in line:
++                    continue
++                k, _, v = line.partition("=")
++                k, v = k.strip(), v.strip()
++                if k in KEYS and v:
++                    out[k] = v
++    except (OSError, UnicodeDecodeError):
++        pass
++    return out
++
++
++def load():
++    """Подставить ключи из файла в os.environ. Никогда не падает."""
++    try:
++        data = read_file()
++        force = prefer_file()
++        for k, v in data.items():
++            if force or not os.environ.get(k):
++                os.environ[k] = v
++    except Exception:
++        pass
++
++
++def _write(data, p):
++    folder = os.path.dirname(p)
++    os.makedirs(folder, mode=0o700, exist_ok=True)
++    tmp = p + ".tmp"
++    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
++    with os.fdopen(fd, "w", encoding="utf-8") as f:
++        f.write("# ключи для фоновых процессов, пишет box_env.py save (tg_ensure.sh). Не печатать, в git не класть.\n")
++        for k in KEYS:
++            if k in data:
++                f.write(f"{k}={data[k]}\n")
++    os.chmod(tmp, 0o600)
++    os.replace(tmp, p)
++
++
++def save():
++    """env -> файл. Пустые значения env не стирают файл. Возвращает (сохранено, изменено) - только имена."""
++    if prefer_file():
++        return None, None   # фоновый процесс: его env старее файла, перезаписывать нельзя
++    p = path()
++    old = read_file(p)
++    new = dict(old)
++    for k in KEYS:
++        v = (os.environ.get(k) or "").strip()
++        if v and "\n" not in v and "\r" not in v:
++            new[k] = v
++    changed = sorted(k for k in new if old.get(k) != new[k])
++    if changed or not os.path.exists(p):
++        _write(new, p)
++    return sorted(new), changed
++
++
++def has(key):
++    return bool((os.environ.get(key) or "").strip() or read_file().get(key))
++
++
++def main(argv):
++    cmd = argv[1] if len(argv) > 1 else "status"
++    if cmd == "save":
++        saved, changed = save()
++        if saved is None:
++            print("SKIP: фоновый процесс (BOX_SECRETS_PREFER_FILE=1), файл не трогаю")
++            return 0
++        print(f"OK: в файле {len(saved)} ключей" + (f", обновлены: {', '.join(changed)}" if changed else ", без изменений"))
++        return 0
++    if cmd == "has" and len(argv) > 2:
++        return 0 if has(argv[2]) else 1
++    if cmd == "status":
++        data = read_file()
++        print(f"файл: {path()} ({'есть' if os.path.exists(path()) else 'нет'})")
++        for k in KEYS:
++            e = (os.environ.get(k) or "").strip()
++            f = data.get(k, "")
++            same = "-" if not (e and f) else ("совпадает" if e == f else "РАЗНЫЕ")
++            print(f"{k}: env={'да' if e else 'нет'} файл={'да' if f else 'нет'} {same}")
++        return 0
++    print(__doc__)
++    return 2
++
++
++if __name__ == "__main__":
++    sys.exit(main(sys.argv))
+diff --git a/shared-tools/common.py b/shared-tools/common.py
+index 2680888..64aca4f 100644
+--- a/shared-tools/common.py
++++ b/shared-tools/common.py
+@@ -2,6 +2,11 @@
+ import fcntl, json, os, sys, time, hashlib, contextlib, socket, ssl, re
+ 
+ BASE = os.path.dirname(os.path.abspath(__file__))
++try:   # ключи из файла секретов (box_env.py) до того, как инструменты прочитают env. Нет модуля - только env, как раньше
++    if BASE not in sys.path: sys.path.insert(0, BASE)
++    import box_env; box_env.load()
++except Exception:
++    pass
+ STATE = os.path.join(BASE, "state")
+ LOGS = os.path.join(BASE, "logs")
+ os.makedirs(STATE, exist_ok=True); os.makedirs(LOGS, exist_ok=True)
+diff --git a/shared-tools/health_check.sh b/shared-tools/health_check.sh
+index e7ae7f5..2d9de17 100755
+--- a/shared-tools/health_check.sh
++++ b/shared-tools/health_check.sh
+@@ -1,7 +1,24 @@
+ #!/bin/bash
+-# Daily health check (read-only). Prints OK/FAIL lines; routine alerts Vika only on FAIL.
+-cd "$(dirname "$0")"; PY=./pyenv/bin/python; rc=0
+-$PY yandex_mail.py health 2>&1 | tail -1 || rc=1
+-$PY yandex_calendar.py health 2>&1 | tail -1 || rc=1
+-$PY tg.py status 2>&1 | head -2 || rc=1
++# Daily health check (read-only). Prints one line per check; exit 1 if any check failed (routine alerts Vika on FAIL).
++# 06.12.2026: the exit code used to come from tail/head, so the script always said 0. Telegram is checked through
++# tg_bot.py (the reader that works), not tg.py (user API, not configured). pyenv and faster-whisper are checked too:
++# after "Update Bot's Computer" they are gone until ./setup.sh.
++cd "$(dirname "$0")" || exit 1
++PY=./pyenv/bin/python; [ -x "$PY" ] || PY=python3
++rc=0
++
++check() {  # name lines command... : prints the command's last line (or first N lines for tg), the exit code is the command's own
++  local name=$1 lines=$2 out code; shift 2
++  out=$("$@" 2>&1); code=$?
++  if [ "$lines" = last ]; then out=$(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | tail -n 1)
++  else out=$(printf '%s\n' "$out" | head -n "$lines"); fi
++  [ "$code" -eq 0 ] || { rc=1; out="FAIL (код $code): $out"; }
++  printf '%s: %s\n' "$name" "$out"
++}
++
++if [ -x ./pyenv/bin/python ]; then echo "pyenv: OK"; else echo "pyenv: FAIL нет ./pyenv, запусти ./setup.sh"; rc=1; fi
++check mail last "$PY" yandex_mail.py health
++check calendar last "$PY" yandex_calendar.py health
++check telegram 6 "$PY" tg_bot.py health
++check voice last "$PY" -c "import faster_whisper; print('OK faster-whisper')"
+ exit $rc
+diff --git a/shared-tools/setup.sh b/shared-tools/setup.sh
+index 099be45..9594aa7 100755
+--- a/shared-tools/setup.sh
++++ b/shared-tools/setup.sh
+@@ -2,10 +2,12 @@
+ # Re-creates the python env after a box "Update" (installed packages are lost, files are kept).
+ # yandex_mail.py and yandex_calendar.py use stdlib + common.py (no extra pip packages).
+ # Calendar secret is env YANDEX_VU_CALENDAR_APP_PASSWORD (type «Календарь»), not the mail password.
++# faster-whisper (voice transcription, tg_voice.py) is installed separately: if it fails, the rest still works.
+ set -e
+ cd "$(dirname "$0")"
+ [ -d pyenv ] || python3 -m venv pyenv
+ ./pyenv/bin/pip -q install telethon qrcode pillow "python-socks[asyncio]"
++./pyenv/bin/pip -q install faster-whisper || echo "WARNING: faster-whisper не установился, голосовые не будут расшифровываться (повтори ./setup.sh)"
+ mkdir -p state logs
+ mkdir -p -m 700 /home/box/.secrets
+ echo "ok"
+diff --git a/shared-tools/test_reliability.py b/shared-tools/test_reliability.py
+index 8b2b0c6..fabcaf3 100644
+--- a/shared-tools/test_reliability.py
++++ b/shared-tools/test_reliability.py
+@@ -1,6 +1,8 @@
+ #!/usr/bin/env python3
+-"""Проверки очереди без Telegram и без сети. Запуск: python3 test_reliability.py"""
+-import io, os, sys, tempfile, contextlib
++"""Проверки очереди без Telegram и без сети. Запуск: python3 test_reliability.py
++Ключи бокса и токен Google тесты не читают: ни одна проверка не пишет Вике и не трогает настоящую таблицу памяти."""
++import io, os, sys, json, stat, shutil, tempfile, contextlib
++from datetime import datetime, timedelta
+ from types import SimpleNamespace
+ 
+ ROOT = tempfile.mkdtemp(prefix="tgfix-")
+@@ -11,6 +13,14 @@ os.environ["TG_BOT_ALLOWLIST"] = os.path.join(ROOT, "allow.json")
+ os.environ["TG_BOT_NOW"] = "2026-12-04 12:00"
+ os.environ.pop("TG_EVA_READER_BOT_TOKEN", None)
+ os.environ.pop("TG_ALERT_CHAT_ID", None)
++# С 06.12.2026 инструменты берут ключи из файла секретов бокса, а токен Google с диска. Тестам - пустые пути:
++# иначе проверка тревог написала бы Вике, а проверка памяти переписала бы настоящую таблицу.
++os.environ["BOX_SECRETS_FILE"] = os.path.join(ROOT, "no-secrets.env")
++os.environ["TG_GDRIVE_TOKEN_FILE"] = os.path.join(ROOT, "no-gdrive-token")
++os.environ["TG_ALERT_CHAT_FILE"] = os.path.join(ROOT, "no-alert-chat")
++os.environ["TG_SECRETS_DIR"] = os.path.join(ROOT, "no-webhook-secrets")
++for _k in ("GDRIVE_ACCESS_TOKEN", "BOX_SECRETS_PREFER_FILE", "YANDEX_VU_CALENDAR_APP_PASSWORD", "YANDEX_VU_APP_PASSWORD"):
++    os.environ.pop(_k, None)
+ 
+ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+ import tg_bot as T
+@@ -123,16 +133,244 @@ def test_drive_without_token_leaves_local_memory():
+     check("sheet is not touched without a token", ok is False and err == "no token")
+     check("local note still exists", any(it["text"] == "локально, пока нет ключа Диска" for it in T.memory_load()))
+ 
++# ---------------- 06.12.2026 ----------------
++
++class _Resp:
++    def __init__(self, body=b"{}"): self.body = body
++    def __enter__(self): return self
++    def __exit__(self, *a): return False
++    def read(self): return self.body
++
++def test_sheet_is_exactly_200_rows():
++    items = [{"id": i, "status": "open" if i % 3 == 0 else "done", "text": f"t{i}", "scope": "all", "by": "t"} for i in range(1, 301)]
++    rows, dropped = T.memory_sheet_rows(items)
++    ids = [r[0] for r in rows[1:] if r[0] != ""]
++    check("sheet rows match the A1:G200 range (201 rows were refused by Sheets)", len(rows) == T.MEMORY_SHEET_ROWS == 200 and rows[0] == T.MEMORY_HEADER)
++    check("every open note stays in the sheet", all(i in ids for i in range(3, 301, 3)))
++    check("overflow is counted, the oldest closed notes go first", dropped == 101 and len(ids) == 199 and 299 in ids and 1 not in ids and ids == sorted(ids))
++    sent = {}
++    def fake_urlopen(req, timeout=None):
++        sent["url"] = req.full_url; sent["method"] = req.get_method(); sent["body"] = json.loads(req.data.decode("utf-8"))
++        return _Resp()
++    real = T.urllib.request.urlopen
++    T.urllib.request.urlopen = fake_urlopen
++    os.environ["GDRIVE_ACCESS_TOKEN"] = "test-token-not-real"
++    try:
++        ok, err = T.memory_drive_push(items)
++    finally:
++        T.urllib.request.urlopen = real
++        os.environ.pop("GDRIVE_ACCESS_TOKEN", None)
++    status = T._read_json(os.path.join(T.STATE, "memory-drive-status.json"), {})
++    check("push sends as many rows as the range holds", ok and sent.get("method") == "PUT" and len(sent["body"]["values"]) == 200 and sent["url"].count("G200") == 1)
++    check("status says how many notes did not fit", status.get("ok") is True and status.get("dropped") == 101)
++
++def test_unowned_ack_alias():
++    check("ack command for unowned chats has no space in the bot name", P.ack_name(P.UNOWNED) == "unowned" and P.ack_name("Ника") == "Ника")
++    check("an odd bot name is quoted for the shell", P.ack_name("Кто то") == "'Кто то'")
++    P.pending_save({P.UNOWNED: {"rowid": 7, "attempts": 1}})
++    buf = io.StringIO()
++    with contextlib.redirect_stdout(buf):
++        rc = P.cmd_ack(SimpleNamespace(bot="unowned", rowid=7))
++    cur = int(T.cursor_get(P.poll_cursor_name(P.UNOWNED)).get("rowid") or 0)
++    check("ack --bot unowned closes the unowned row", rc == 0 and buf.getvalue().startswith("OK") and cur == 7 and P.UNOWNED not in P.pending_load())
++
++def test_memory_fits_in_body():
++    for i in range(12):
++        T.memory_add("Ника", f"длинная заметка {i} " + "слово " * 60, "Ника")
++        T.memory_add("Клео", f"общая заметка {i} " + "слово " * 60, "all")
++    body = {"rows": ["x" * 100] * 160}
++    P.attach_memory(body, ["Ника", "Соня"])
++    check("signal body with memory stays within MAX_BODY", P._size(body) <= P.MAX_BODY)
++    check("notes that did not fit are counted, not dropped silently", "memory_more" in body)
++    small = {"rows": []}
++    P.attach_memory(small, ["Ника", "Соня"])
++    mem = small.get("memory") or {}
++    check("shared notes go once under all, own notes under the bot",
++          len(mem.get("all", [])) == 8 and len(mem.get("Ника", [])) == 8 and "Соня" not in mem
++          and all(it["text"].startswith("длинная") for it in mem["Ника"]) and all(not it["text"].startswith("длинная") for it in mem["all"]))
++
++def test_api_survives_html_from_proxy():
++    api = T.Api("0:test-not-real")
++    api.opener = SimpleNamespace(open=lambda req, timeout=None: _Resp(b"<html>502 Bad Gateway</html>"))
++    try:
++        api.call("getMe"); msg = ""
++    except RuntimeError as e:
++        msg = str(e)
++    check("HTML from the proxy is a clear error, not a crash", "not JSON" in msg)
++    api.opener = SimpleNamespace(open=lambda req, timeout=None: _Resp(b'{"ok": false, "error_code": 401, "description": "Unauthorized"}'))
++    try:
++        api.call("getMe"); code = None
++    except T.ApiError as e:
++        code = e.code
++    check("a revoked token is reported as 401 and treated as dead", code == 401 and code in T.TOKEN_DEAD)
++
++def test_owner_name_is_not_trusted_after_business():
++    c = T.open_db()
++    c.execute("INSERT INTO messages(chat_id,message_id,text,ts,sender_id,sender_name) VALUES(50,1,'привет',300,777,'Vicky Duck')")
++    c.execute("INSERT INTO messages(chat_id,message_id,text,ts,sender_id,business_connection_id) VALUES(52,1,'клиент',310,42,'bc-learn')")
++    c.commit()
++    before = T.owners(c)
++    os.environ["TG_ALERT_CHAT_ID"] = "555"
++    by_alert = T.owners(c)
++    os.environ.pop("TG_ALERT_CHAT_ID", None)
++    calls = []
++    class FakeApi:
++        def call(self, method, params=None, timeout=70):
++            calls.append((method, (params or {}).get("business_connection_id")))
++            return {"id": params["business_connection_id"], "user": {"id": 555, "first_name": "owner"}, "user_chat_id": 555,
++                    "date": 1, "is_enabled": True, "rights": {"can_reply": True}}
++    lg = SimpleNamespace(info=lambda *a: None, error=lambda *a: None)
++    tried = set()
++    T.learn_business_connections(FakeApi(), c, lg, tried)
++    T.learn_business_connections(FakeApi(), c, lg, tried, T.batch_business_ids([{"business_message": {"business_connection_id": "bc-learn"}}]))
++    after = T.owners(c)
++    c.execute("DELETE FROM business_connections"); c.execute("DELETE FROM messages WHERE chat_id IN (50, 52)"); c.commit(); c.close()
++    check("before anything is known the name fallback still works", 777 in before)
++    check("the owner's private alert chat beats a matching name", by_alert == {555})
++    check("the owner is asked from Telegram once per unknown connection", calls == [("getBusinessConnection", "bc-learn")])
++    check("once the owner id is known, a stranger with the same name is not the owner", after == {555})
++
++def test_biz_id_prefers_live_connection():
++    c = T.open_db()
++    c.execute("INSERT INTO messages(chat_id,message_id,text,ts,business_connection_id) VALUES(51,1,'старое',500,'bc-from-message')")
++    c.commit()
++    only_msg = T._biz_id(c)
++    c.execute("INSERT INTO business_connections(id,owner_user_id,is_enabled,updated) VALUES('bc-old',555,0,900)")
++    c.execute("INSERT INTO business_connections(id,owner_user_id,is_enabled,updated) VALUES('bc-new',555,1,800)")
++    c.commit()
++    live = T._biz_id(c)
++    c.execute("DELETE FROM business_connections"); c.execute("DELETE FROM messages WHERE chat_id=51"); c.commit(); c.close()
++    check("without connections the last message's id is used", only_msg == "bc-from-message")
++    check("the enabled connection wins over an old one and over message history", live == "bc-new")
++
++def test_box_env_file_and_precedence():
++    import box_env as B
++    path = os.path.join(ROOT, "secrets", "tools.env")
++    keep = {k: os.environ.pop(k) for k in list(B.KEYS) + ["BOX_SECRETS_FILE", "BOX_SECRETS_PREFER_FILE"] if k in os.environ}
++    try:
++        os.environ["BOX_SECRETS_FILE"] = path
++        os.environ["TG_API_ID"] = "111"
++        saved, changed = B.save()
++        mode = stat.S_IMODE(os.stat(path).st_mode)
++        check("save writes session keys to a private file", saved == ["TG_API_ID"] and changed == ["TG_API_ID"] and mode == 0o600 and B.read_file(path).get("TG_API_ID") == "111")
++        os.environ["TG_API_ID"] = ""
++        B.save()
++        check("an empty env value does not erase the saved key", B.read_file(path).get("TG_API_ID") == "111" and B.has("TG_API_ID"))
++        with open(path, "a", encoding="utf-8") as f:
++            f.write("KLABS_API_BASE=https://file.example\nNOT_A_KEY=x\n")
++        os.environ["TG_API_ID"] = "222"
++        B.load()
++        check("in a session env wins, the file only fills gaps", os.environ["TG_API_ID"] == "222" and os.environ.get("KLABS_API_BASE") == "https://file.example" and "NOT_A_KEY" not in os.environ)
++        os.environ["BOX_SECRETS_PREFER_FILE"] = "1"
++        B.load()
++        check("in background processes the file wins over stale env", os.environ["TG_API_ID"] == "111")
++        check("a background process never overwrites the file", B.save() == (None, None) and B.read_file(path).get("TG_API_ID") == "111")
++        os.environ.pop("BOX_SECRETS_PREFER_FILE")
++        os.environ["TG_API_ID"] = "bad\nvalue"
++        B.save()
++        check("a value with a line break is not saved", B.read_file(path).get("TG_API_ID") == "111")
++    finally:
++        for k in list(B.KEYS) + ["BOX_SECRETS_FILE", "BOX_SECRETS_PREFER_FILE"]:
++            os.environ.pop(k, None)
++        os.environ.update(keep)
++        shutil.rmtree(os.path.dirname(path), ignore_errors=True)
++
++def test_alert_can_be_cleared():
++    T.notify_owner("test-clear", "проверка")
++    check("alert is recorded as open", "test-clear" in T._read_json(T.OWNER_ALERT, {}).get("open", {}))
++    buf = io.StringIO()
++    with contextlib.redirect_stdout(buf):
++        T.cmd_alert_owner(SimpleNamespace(reason="test-clear", detail=None, clear=True))
++    check("alert-owner --clear removes it", buf.getvalue().strip() == "CLEARED" and "test-clear" not in T._read_json(T.OWNER_ALERT, {}).get("open", {}))
++    check("clearing twice is harmless", T.clear_owner_alert("test-clear") is False)
++
++def test_voice_without_package_keeps_queue():
++    import tg_voice as V
++    c = T.open_db()
++    c.execute("INSERT INTO messages(chat_id,message_id,text,ts,media_type,media_json) VALUES(60,1,'',700,'voice',?)", (json.dumps({"file_id": "f1", "duration": 5}),))
++    c.commit(); c.close()
++    had = "faster_whisper" in sys.modules
++    saved = sys.modules.get("faster_whisper")
++    sys.modules["faster_whisper"] = None   # import дает ImportError, как на боксе после обновления
++    code = None
++    try:
++        with contextlib.redirect_stderr(io.StringIO()):
++            V.run(SimpleNamespace(chat=None, max_audio=900, dry_run=False, budget=60, model="small", beam=1))
++    except SystemExit as e:
++        code = e.code
++    finally:
++        if had: sys.modules["faster_whisper"] = saved
++        else: sys.modules.pop("faster_whisper", None)
++    c = T.open_db()
++    row = c.execute("SELECT attempts FROM transcripts WHERE chat_id=60 AND message_id=1").fetchone()
++    c.execute("UPDATE messages SET deleted=1 WHERE chat_id=60"); c.commit(); c.close()
++    check("no faster-whisper: exit code 3 and no attempt spent", code == 3 and (row is None or row["attempts"] == 0))
++    check("no faster-whisper: an alert is recorded", "voice-package" in T._read_json(T.OWNER_ALERT, {}).get("open", {}))
++
++CAL_ICS = "\r\n".join([
++    "BEGIN:VCALENDAR", "VERSION:2.0",
++    "BEGIN:VEVENT", "UID:weekly-1", "SUMMARY:Планерка",
++    "DTSTART;TZID=Europe/Moscow:20261201T100000", "DTEND;TZID=Europe/Moscow:20261201T110000",
++    "RRULE:FREQ=WEEKLY;BYDAY=TU,TH", "EXDATE;TZID=Europe/Moscow:20261208T100000", "END:VEVENT",
++    "BEGIN:VEVENT", "UID:weekly-1", "RECURRENCE-ID;TZID=Europe/Moscow:20261210T100000", "SUMMARY:Планерка (перенос)",
++    "DTSTART;TZID=Europe/Moscow:20261210T150000", "DTEND;TZID=Europe/Moscow:20261210T160000", "END:VEVENT",
++    "BEGIN:VEVENT", "UID:lastfri", "SUMMARY:Итоги месяца",
++    "DTSTART;TZID=Europe/Moscow:20261127T170000", "DURATION:PT1H", "RRULE:FREQ=MONTHLY;BYDAY=-1FR",
++    "BEGIN:VALARM", "ACTION:DISPLAY", "DESCRIPTION:Напоминание", "TRIGGER:-PT15M", "END:VALARM", "END:VEVENT",
++    "BEGIN:VEVENT", "UID:outlook", "SUMMARY:Outlook",
++    'DTSTART;TZID="(UTC+03:00) Moscow, St. Petersburg":20261209T120000',
++    'DTEND;TZID="(UTC+03:00) Moscow, St. Petersburg":20261209T123000', "END:VEVENT",
++    "BEGIN:VEVENT", "UID:hourly", "SUMMARY:Каждый час", "DTSTART;TZID=Europe/Moscow:20261101T090000",
++    "DTEND;TZID=Europe/Moscow:20261101T091000", "RRULE:FREQ=HOURLY", "END:VEVENT",
++    "END:VCALENDAR", ""])
++
++def test_calendar_recurring_meetings():
++    os.environ["YANDEX_MAIL_USER"] = "test@example.invalid"   # модуль календаря без него не загружается; в сеть тест не ходит
++    from zoneinfo import ZoneInfo
++    import yandex_calendar as Y
++    msk = ZoneInfo("Europe/Moscow")
++    evs = Y.parse_vevents(CAL_ICS)
++    def window(a, b):
++        qs, qe = datetime(*a, tzinfo=msk), datetime(*b, tzinfo=msk)
++        with contextlib.redirect_stderr(io.StringIO()):
++            out = Y.expand_events(evs, qs, qe)
++        return sorted((e["start"].strftime("%m-%d %H:%M"), e["summary"], bool(e.get("recurrence_unsupported")))
++                      for e in out if e.get("recurrence_unsupported") or Y._overlaps(e, qs, qe))
++    week = window((2026, 12, 7), (2026, 12, 14))
++    check("weekly meeting: the cancelled day is gone, the moved one is at its new time",
++          [w[:2] for w in week if not w[2]] == [("12-09 12:00", "Outlook"), ("12-10 15:00", "Планерка (перенос)")])
++    check("an unsupported rule is shown with a flag, not silently dropped", any(w[1] == "Каждый час" and w[2] for w in week))
++    late = [w[:2] for w in window((2026, 12, 20), (2027, 1, 1)) if not w[2]]
++    check("series that started last month show up this month", late == [("12-22 10:00", "Планерка"), ("12-24 10:00", "Планерка"), ("12-25 17:00", "Итоги месяца"),
++                                                                          ("12-29 10:00", "Планерка"), ("12-31 10:00", "Планерка")])
++    lastfri = [e for e in evs if e["uid"] == "lastfri"][0]
++    outlook = [e for e in evs if e["uid"] == "outlook"][0]
++    check("a reminder inside the event does not replace its fields", lastfri["description"] == "" and lastfri["summary"] == "Итоги месяца")
++    check("Outlook time zone names are understood", outlook["start"].utcoffset() == timedelta(hours=3) and outlook["start"].hour == 12)
++
+ if __name__ == "__main__":
+-    test_offset_stops_on_store_error()
+-    test_offset_none_when_first_fails()
+-    test_all_owners_polled()
+-    test_ack_does_not_skip()
+-    test_check_keeps_unshown_prefix()
+-    test_alert_without_chat_is_visible()
+-    test_memory_survives_and_stays_scoped()
+-    test_memory_backup_restores_after_delete()
+-    test_drive_without_token_leaves_local_memory()
++    try:
++        test_offset_stops_on_store_error()
++        test_offset_none_when_first_fails()
++        test_all_owners_polled()
++        test_ack_does_not_skip()
++        test_check_keeps_unshown_prefix()
++        test_alert_without_chat_is_visible()
++        test_memory_survives_and_stays_scoped()
++        test_memory_backup_restores_after_delete()
++        test_drive_without_token_leaves_local_memory()
++        test_sheet_is_exactly_200_rows()
++        test_unowned_ack_alias()
++        test_memory_fits_in_body()
++        test_api_survives_html_from_proxy()
++        test_owner_name_is_not_trusted_after_business()
++        test_biz_id_prefers_live_connection()
++        test_box_env_file_and_precedence()
++        test_alert_can_be_cleared()
++        test_voice_without_package_keeps_queue()
++        test_calendar_recurring_meetings()
++    finally:
++        shutil.rmtree(ROOT, ignore_errors=True)
+     if fails:
+         print(fails, "failed")
+         sys.exit(1)
+diff --git a/shared-tools/tg_bot.py b/shared-tools/tg_bot.py
+index 1483635..3de5f4e 100755
+--- a/shared-tools/tg_bot.py
++++ b/shared-tools/tg_bot.py
+@@ -1,7 +1,7 @@
+ #!/usr/bin/env python3
+ """tg_bot.py - READ-ONLY Telegram access for Vika's bot team via bot @eva_reader_bot (Bot API).
+ One collector process long-polls getUpdates and stores everything in SQLite. All other commands read that DB.
+-Sending exists ONLY as a guarded two-step: send-draft (writes a pending draft, sends nothing) and send-approved (run by Клео only, after Vika's explicit "да" on the exact text and chat, once per draft). Token only from env TG_EVA_READER_BOT_TOKEN (never printed, never logged, never saved).
++Sending exists ONLY as a guarded two-step: send-draft (writes a pending draft, sends nothing) and send-approved (run by Клео only, after Vika's explicit "да" on the exact text and chat, once per draft). Token from env TG_EVA_READER_BOT_TOKEN or the box secrets file (box_env.py, chmod 600), never printed, never logged.
+ 
+ Commands: collect (daemon, one instance) | chats [--bot NAME] | read --chat X --since T [--limit N] [--bot NAME] | search TEXT [--chat X] [--bot NAME] | health | allowlist [--bot NAME] | unowned | triage [--since T] [--limit N] [--force]
+           | check --bot NAME [--hours 9-20] [--weekends] [--peek] [--force] (new messages in the bot's chats since the last check, prints HIT/NONE, cursor in state/cursors/)
+@@ -15,6 +15,11 @@ import argparse, fcntl, json, logging, logging.handlers, os, re, sqlite3, sys, t
+ from datetime import datetime, timedelta, timezone
+ 
+ BASE = os.path.dirname(os.path.abspath(__file__))
++try:   # ключи из файла секретов (box_env.py): фоновые процессы видят новый ключ без перезапуска бокса. Нет модуля - только env, как раньше
++    if BASE not in sys.path: sys.path.insert(0, BASE)
++    import box_env; box_env.load()
++except Exception:
++    pass
+ DATA = os.environ.get("TG_BOT_DATA", "/workspace/shared-data/tg")
+ DB = os.path.join(DATA, "tg.db")
+ STATE = os.environ.get("TG_BOT_STATE") or os.path.join(BASE, "state")
+@@ -100,7 +105,12 @@ class Api:
+             body = e.read()
+         except Exception as e:
+             raise RuntimeError(f"network error: {type(e).__name__}")   # never include the URL
+-        j = json.loads(body)
++        try:
++            j = json.loads(body)
++        except ValueError:   # прокси или шлюз вернул HTML вместо ответа Telegram: исход запроса неизвестен
++            raise RuntimeError(f"bad response, not JSON ({len(body or b'')} bytes), probably the proxy")
++        if not isinstance(j, dict):
++            raise RuntimeError("bad response, not a JSON object")
+         if not j.get("ok"): raise ApiError(j.get("error_code"), j.get("description", ""), (j.get("parameters") or {}).get("retry_after"))
+         return j["result"]
+ def _api_download(self, file_path, dest, timeout=120, max_bytes=25_000_000):
+@@ -219,37 +229,74 @@ def alert_chat_id():
+             return None
+     return int(v) if re.fullmatch(r"-?\d+", v) else None
+ 
++def _alert_lock():
++    os.makedirs(STATE, exist_ok=True)
++    f = open(OWNER_ALERT + ".lock", "a+")
++    fcntl.flock(f, fcntl.LOCK_EX)
++    return f
++
+ def notify_owner(reason, detail):
+     """One short status line from the bot to Vika. Deduped per reason. Never prints the token.
+     This is an ops alert, not a client message, so it does not go through send-approved.
+-    Without a chat id the alert stays in state/owner_alert.json and health prints it."""
+-    os.makedirs(STATE, exist_ok=True)
+-    data = _read_json(OWNER_ALERT, {"sent": {}, "open": {}})
+-    now = int(time.time())
+-    data.setdefault("sent", {}); data.setdefault("open", {})
+-    data["open"][reason] = {"detail": detail, "ts": now, "msk": msk(now)}
+-    prev = data["sent"].get(reason) or {}
+-    gap_ok = now - int(prev.get("ts") or 0) >= ALERT_MIN_GAP
+-    chat = alert_chat_id()
+-    token = os.environ.get(TOKEN_ENV) or ""
+-    sent, err = False, None
+-    if not gap_ok:
+-        err = "dedup"
+-    elif not chat:
+-        err = "no TG_ALERT_CHAT_ID"
+-    elif not token:
+-        err = "no token"
+-    else:
+-        text = ("Ева, сбой чтения. " + detail)[:3500]
++    Without a chat id the alert stays in state/owner_alert.json and health prints it.
++    When the cause is gone, clear_owner_alert(reason) removes it from the open list."""
++    lk = _alert_lock()
++    try:
++        data = _read_json(OWNER_ALERT, {"sent": {}, "open": {}})
++        now = int(time.time())
++        data.setdefault("sent", {}); data.setdefault("open", {})
++        data["open"][reason] = {"detail": detail, "ts": now, "msk": msk(now)}
++        prev = data["sent"].get(reason) or {}
++        gap_ok = now - int(prev.get("ts") or 0) >= ALERT_MIN_GAP
++        chat = alert_chat_id()
++        token = os.environ.get(TOKEN_ENV) or ""
++        sent, err = False, None
++        if not gap_ok:
++            err = "dedup"
++        elif not chat:
++            err = "no TG_ALERT_CHAT_ID"
++        elif not token:
++            err = "no token"
++        else:
++            text = ("Сбой на боксе ботов. " + detail)[:3500]
++            try:
++                Api(token, allow_send=True).call("sendMessage", {"chat_id": chat, "text": text}, timeout=30)
++                sent = True
++                data["sent"][reason] = {"ts": now, "msk": msk(now)}
++            except Exception as e:
++                err = type(e).__name__
++        data["open"][reason]["last_try"] = "sent" if sent else err
++        _write_json_atomic(OWNER_ALERT, data)
++        return sent, err
++    finally:
++        lk.close()
++
++def clear_owner_alert(reason):
++    """Причина прошла: убрать тревогу из открытых, чтобы health не показывал старое. Дедуп отправки (6 ч) остается."""
++    if not os.path.exists(OWNER_ALERT):
++        return False
++    lk = _alert_lock()
++    try:
++        data = _read_json(OWNER_ALERT, None)
++        if not isinstance(data, dict) or reason not in (data.get("open") or {}):
++            return False
++        data["open"].pop(reason, None)
++        _write_json_atomic(OWNER_ALERT, data)
++        return True
++    finally:
++        lk.close()
++
++# Тревоги, найденные при записи апдейтов. Шлем после commit, чтобы не держать базу на время сетевого запроса.
++PENDING_ALERTS = []   # (reason, detail) или (reason, None) = снять тревогу
++
++def flush_pending_alerts():
++    while PENDING_ALERTS:
++        reason, detail = PENDING_ALERTS.pop(0)
+         try:
+-            Api(token, allow_send=True).call("sendMessage", {"chat_id": chat, "text": text}, timeout=30)
+-            sent = True
+-            data["sent"][reason] = {"ts": now, "msk": msk(now)}
+-        except Exception as e:
+-            err = type(e).__name__
+-    data["open"][reason]["last_try"] = "sent" if sent else err
+-    _write_json_atomic(OWNER_ALERT, data)
+-    return sent, err
++            if detail is None: clear_owner_alert(reason)
++            else: notify_owner(reason, detail)
++        except Exception:
++            pass
+ 
+ def drop_conflicting_webhook(api, lg):
+     """Long polling cannot run while a webhook is set (409). Drop it, keep pending updates, tell Vika once."""
+@@ -287,18 +334,71 @@ def store_update(c, u):
+                   (e.get("date", now), msk(e.get("date", now)), k, ch["id"], f"{uname(e.get('from'))}: {(e.get('old_chat_member') or {}).get('status')} -> {st} ({uname((e.get('new_chat_member') or {}).get('user'))})", json.dumps(e, ensure_ascii=False)))
+     elif "business_connection" in u:
+         b = u["business_connection"]; own = b.get("user") or {}; upsert_user(c, own, b.get("date", now))
+-        rights = b.get("rights") or ({"can_reply": b.get("can_reply")} if "can_reply" in b else {})
+-        c.execute("INSERT INTO business_connections(id,owner_user_id,owner_name,can_reply,is_enabled,rights,updated) VALUES(?,?,?,?,?,?,?) "
+-                  "ON CONFLICT(id) DO UPDATE SET owner_user_id=excluded.owner_user_id,owner_name=excluded.owner_name,can_reply=excluded.can_reply,is_enabled=excluded.is_enabled,rights=excluded.rights,updated=excluded.updated",
+-                  (b["id"], own.get("id"), uname(own), int(bool(b.get("can_reply") or rights.get("can_reply"))), int(bool(b.get("is_enabled"))), json.dumps(rights), now))
++        rights = upsert_business_connection(c, b, now)
+         c.execute("INSERT INTO events(ts,ts_msk,kind,chat_id,summary,raw) VALUES(?,?,?,?,?,?)",
+                   (now, msk(now), "business_connection", b.get("user_chat_id"), f"owner={uname(own)} enabled={b.get('is_enabled')} rights={json.dumps(rights)}", json.dumps(b, ensure_ascii=False)))
++        if b.get("is_enabled"):
++            PENDING_ALERTS.append(("business-off", None))
++        else:
++            PENDING_ALERTS.append(("business-off", "Бот-читатель отключен от Telegram Business (Chat automation). Личные чаты больше не собираются, отправка от имени Вики не работает. Подключи бота снова в настройках Telegram: Telegram для бизнеса, чат-боты."))
+     elif "deleted_business_messages" in u:
+         d = u["deleted_business_messages"]; ch = d["chat"]; upsert_chat(c, ch, now, 1)
+         for mid in d.get("message_ids", []): c.execute("UPDATE messages SET deleted=1 WHERE chat_id=? AND message_id=?", (ch["id"], mid))
+         c.execute("INSERT INTO events(ts,ts_msk,kind,chat_id,summary,raw) VALUES(?,?,?,?,?,?)", (now, msk(now), "deleted_business_messages", ch["id"], f"ids={d.get('message_ids')}", json.dumps(d, ensure_ascii=False)))
+ 
++def upsert_business_connection(c, b, now):
++    """Строка подключения из события business_connection или из ответа getBusinessConnection. Возвращает rights."""
++    own = b.get("user") or {}
++    rights = b.get("rights") or ({"can_reply": b.get("can_reply")} if "can_reply" in b else {})
++    c.execute("INSERT INTO business_connections(id,owner_user_id,owner_name,can_reply,is_enabled,rights,updated) VALUES(?,?,?,?,?,?,?) "
++              "ON CONFLICT(id) DO UPDATE SET owner_user_id=excluded.owner_user_id,owner_name=excluded.owner_name,can_reply=excluded.can_reply,is_enabled=excluded.is_enabled,rights=excluded.rights,updated=excluded.updated",
++              (b["id"], own.get("id"), uname(own), int(bool(b.get("can_reply") or rights.get("can_reply"))), int(bool(b.get("is_enabled"))), json.dumps(rights), now))
++    return rights
++
++def batch_business_ids(ups):
++    out = set()
++    for u in ups:
++        for k in ("business_message", "edited_business_message"):
++            m = u.get(k)
++            if isinstance(m, dict) and m.get("business_connection_id"):
++                out.add(m["business_connection_id"])
++    return out
++
++def learn_business_connections(api, c, lg, tried, ids=None):
++    """Владелец business-подключения, если события business_connection в базе нет: бота подключили до сборщика,
++    или событие забрал другой читатель (409). Без этой строки owners() узнает Вику только по имени, а имя может
++    взять кто угодно. Только чтение (getBusinessConnection), один запрос на каждый новый id за жизнь процесса."""
++    if ids is None:
++        ids = {r["b"] for r in c.execute("SELECT DISTINCT business_connection_id b FROM messages WHERE business_connection_id IS NOT NULL")}
++    known = {r["id"] for r in c.execute("SELECT id FROM business_connections")}
++    for bid in sorted(set(ids) - known - tried)[:5]:
++        tried.add(bid)
++        try:
++            b = api.call("getBusinessConnection", {"business_connection_id": bid}, timeout=30)
++        except Exception as e:   # ApiError или сеть: попробуем снова после перезапуска сборщика
++            lg.info("getBusinessConnection failed: %s", e)
++            continue
++        if not isinstance(b, dict) or not b.get("id"):
++            continue
++        now = int(time.time())
++        with c:
++            upsert_user(c, b.get("user") or {}, now)
++            upsert_business_connection(c, b, now)
++        lg.info("business connection learned via getBusinessConnection, enabled=%s", b.get("is_enabled"))
++
+ # ---------------- collector ----------------
++TOKEN_DEAD = (401, 404)        # Telegram не принимает токен: отозван, перевыпущен или испорчен
++CONFLICT_ALERT_AFTER = 600     # 409 дольше 10 минут: бота опрашивает кто-то еще, сообщения делятся и теряются
++
++def token_rejected(lg, e):
++    """Старым токеном дальше ходить бессмысленно. Выходим с кодом 3: супервизор перезапустит сборщик с паузой,
++    новый процесс прочитает ключ заново (env или файл секретов box_env.py)."""
++    lg.error("token rejected by Telegram (%s), exit so the supervisor restarts with a fresh token", e.code)
++    notify_owner("token-401", f"Telegram не принимает токен бота-читателя (код {e.code}), чаты не собираются. "
++                 "Скорее всего токен перевыпущен в BotFather. Положи новый токен в секреты Grok и выполни в любой сессии агента "
++                 "bash /workspace/shared-tools/tg_ensure.sh, сборщик подхватит его сам.")
++    sys.exit(3)
++
+ def collector():
+     token = os.environ.get(TOKEN_ENV)
+     if not token: sys.exit(f"ERROR: env {TOKEN_ENV} is not set")
+@@ -308,15 +408,32 @@ def collector():
+     except BlockingIOError: sys.exit("ALREADY_RUNNING: another collector holds the lock")
+     lockf.write(str(os.getpid())); lockf.flush()
+     lg = setup_log(); api = Api(token); c = open_db()
+-    me = api.call("getMe"); lg.info("collector started pid=%s bot=@%s", os.getpid(), me.get("username"))
++    try:
++        me = api.call("getMe")
++    except ApiError as e:
++        lg.error("getMe failed: %s", e)
++        if e.code in TOKEN_DEAD: token_rejected(lg, e)
++        sys.exit(4)
++    except Exception as e:   # сеть или прокси: выходим, супервизор повторит с паузой
++        lg.error("getMe failed: %s", e); sys.exit(4)
++    lg.info("collector started pid=%s bot=@%s", os.getpid(), me.get("username"))
++    clear_owner_alert("token-401")
+     meta_set(c, "bot_username", me.get("username")); meta_set(c, "collector_started", int(time.time())); meta_set(c, "collector_pid", os.getpid()); c.commit()
+     drop_conflicting_webhook(api, lg)
++    biz_tried = set()
++    try: learn_business_connections(api, c, lg, biz_tried)
++    except Exception as e: lg.error("learn business connections failed: %s", e)
+     offset = int(meta_get(c, "offset", 0) or 0); fails = 0; first = True
++    conflict_since, conflict_alerted = None, False
+     while True:
+         try:
+             params = {"timeout": 0 if first else 50, "allowed_updates": ALLOWED}; first = False
+             if offset: params["offset"] = offset
+             ups = api.call("getUpdates", params, timeout=70); fails = 0
++            if conflict_since is not None:
++                lg.info("409 conflict is over after %ss", int(time.time() - conflict_since))
++                conflict_since, conflict_alerted = None, False
++                clear_owner_alert("conflict-409")
+             now = int(time.time())
+             if ups:
+                 with c:
+@@ -330,6 +447,11 @@ def collector():
+                         meta_set(c, "last_error", f"{msk(now)} store failed, offset not moved"); meta_set(c, "last_error_ts", now)
+                 incomplete = advanced is None or advanced != int(ups[-1]["update_id"]) + 1
+                 lg.info("stored batch offset=%s incomplete=%s", offset, incomplete)
++                flush_pending_alerts()
++                new_biz = batch_business_ids(ups)
++                if new_biz:
++                    try: learn_business_connections(api, c, lg, biz_tried, new_biz)
++                    except Exception as e: lg.error("learn business connections failed: %s", e)
+                 if incomplete:
+                     fails += 1
+                     time.sleep(min(5 * fails, 60))
+@@ -338,8 +460,17 @@ def collector():
+         except ApiError as e:
+             fails += 1; lg.error("api error %s", e)
+             meta_set(c, "last_error", f"{msk(int(time.time()))} {e}"); meta_set(c, "last_error_ts", int(time.time())); c.commit()
++            if e.code in TOKEN_DEAD:
++                token_rejected(lg, e)
+             if e.code == 409:
+                 drop_conflicting_webhook(api, lg)
++                if conflict_since is None:
++                    conflict_since = time.time()
++                elif not conflict_alerted and time.time() - conflict_since >= CONFLICT_ALERT_AFTER:
++                    conflict_alerted = True
++                    notify_owner("conflict-409", f"Бота-читателя опрашивает кто-то еще (409 Conflict) уже {int((time.time() - conflict_since) // 60)} мин. "
++                                 "Сообщения делятся между двумя читателями, часть не попадает в базу. Вероятно, работает старый читатель Евы "
++                                 "(tg_business_reader.py) с тем же токеном. Надежное решение: перевыпустить токен в BotFather и положить новый только на бокс.")
+             time.sleep(min(e.retry or (5 * fails), 60) if e.code != 409 else 5)
+         except Exception as e:
+             fails += 1; lg.error("poll failed: %s", e); time.sleep(min(5 * fails, 60))
+@@ -364,8 +495,14 @@ def find_chats(c, q):
+     return exact or [r for r in rows if ql in (r["title"] or "").lower() or ql in (r["username"] or "").lower()]
+ 
+ def owners(c):
+-    ids = {r["owner_user_id"] for r in c.execute("SELECT owner_user_id FROM business_connections")}
+-    # fallback while business_connection event is not yet collected: Vika's own account by sender name
++    """Telegram id Вики. Надежно: владелец business-подключения, затем личный чат для тревог (TG_ALERT_CHAT_ID:
++    у личного чата id совпадает с id человека). Имя - только если нет ни того, ни другого: имя может взять кто угодно."""
++    ids = {r["owner_user_id"] for r in c.execute("SELECT owner_user_id FROM business_connections") if r["owner_user_id"]}
++    if ids:
++        return ids
++    chat = alert_chat_id()
++    if chat and chat > 0:
++        return {chat}
+     for r in c.execute("SELECT DISTINCT sender_id FROM messages WHERE sender_id IS NOT NULL AND (sender_name LIKE '%Виктория Уткина%' OR sender_name LIKE '%Vicky Duck%' OR sender_name LIKE '%Vikky Duck%')"):
+         ids.add(r["sender_id"])
+     return ids
+@@ -495,6 +632,13 @@ def _print_poll_alert():
+             print("ALERT owner:", line)
+     else:
+         print("owner_alert: нет")
++    st = _read_json(os.path.join(STATE, "memory-drive-status.json"), {})
++    if st.get("ok") is True:
++        print(f"memory-drive: OK {st.get('ts', '')}" + (f", не влезло в таблицу: {st['dropped']}" if st.get("dropped") else ""))
++    elif st.get("error") == "no token":
++        print("memory-drive: нет ключа Google, таблица памяти не обновляется")
++    elif st:
++        print(f"ALERT memory-drive: таблица памяти не обновляется: {str(st.get('error'))[:160]}")
+ 
+ # ---------------- allowlist and triage (read-only, no getUpdates) ----------------
+ ALLOWLIST_PATH = os.environ.get("TG_BOT_ALLOWLIST") or os.path.join(STATE, "tg_allowlist.json")
+@@ -747,12 +891,14 @@ MEMORY_TEXT_MAX = 400
+ MEMORY_SHEET_ID = "1jkuAnTj9mkPovlegRj2ME0COzCEQx9Ow2OD18q5Mo4Y"
+ MEMORY_SHEET_URL = "https://docs.google.com/spreadsheets/d/1jkuAnTj9mkPovlegRj2ME0COzCEQx9Ow2OD18q5Mo4Y/edit"
+ MEMORY_SHEET_TAB = "память"
++MEMORY_SHEET_ROWS = 200   # диапазон A1:G200 вместе с заголовком. Sheets отклоняет запись, если строк больше диапазона
++MEMORY_HEADER = ["id", "ts", "by", "scope", "status", "text", "done_ts"]
+ 
+ def memory_drive_token():
+     env = (os.environ.get("GDRIVE_ACCESS_TOKEN") or "").strip()
+     if env:
+         return env
+-    for path in ("/home/box/.secrets/gdrive_token", os.path.join(STATE, "gdrive_token")):
++    for path in (os.environ.get("TG_GDRIVE_TOKEN_FILE") or "/home/box/.secrets/gdrive_token", os.path.join(STATE, "gdrive_token")):
+         try:
+             token = open(path, encoding="utf-8").read().strip()
+         except OSError:
+@@ -771,12 +917,8 @@ def memory_drive_push(items):
+         except OSError:
+             pass
+         return False, "no token"
+-    rows = [["id", "ts", "by", "scope", "status", "text", "done_ts"]]
+-    for it in items:
+-        rows.append([it.get("id"), it.get("ts") or "", it.get("by") or "", it.get("scope") or "", it.get("status") or "", it.get("text") or "", it.get("done_ts") or ""])
+-    while len(rows) < 201:
+-        rows.append(["", "", "", "", "", "", ""])
+-    range_ = urllib.parse.quote(f"'{MEMORY_SHEET_TAB}'!A1:G200")
++    rows, dropped = memory_sheet_rows(items)
++    range_ = urllib.parse.quote(f"'{MEMORY_SHEET_TAB}'!A1:G{MEMORY_SHEET_ROWS}")
+     url = f"https://sheets.googleapis.com/v4/spreadsheets/{MEMORY_SHEET_ID}/values/{range_}?valueInputOption=RAW"
+     req = urllib.request.Request(url, data=json.dumps({"values": rows, "majorDimension": "ROWS"}).encode("utf-8"), method="PUT",
+                                  headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+@@ -791,11 +933,33 @@ def memory_drive_push(items):
+             pass
+         return False, err
+     try:
+-        json.dump({"ok": True, "rows": len(items), "url": MEMORY_SHEET_URL, "ts": msk(int(time.time()))}, open(status_path, "w", encoding="utf-8"))
++        json.dump({"ok": True, "rows": len(items) - dropped, "dropped": dropped, "url": MEMORY_SHEET_URL, "ts": msk(int(time.time()))}, open(status_path, "w", encoding="utf-8"))
+     except OSError:
+         pass
+     return True, ""
+ 
++def memory_sheet_rows(items):
++    """Ровно MEMORY_SHEET_ROWS строк: заголовок, записи, пустые строки до конца (затирают старое).
++    Если записей больше, чем влезает: все открытые (при переполнении - самые новые), остаток места - самым новым закрытым.
++    Возвращает (rows, сколько записей не попало в таблицу). Локальный файл памяти не меняется."""
++    cap = MEMORY_SHEET_ROWS - 1
++    def num(it):
++        try: return int(it.get("id") or 0)
++        except (TypeError, ValueError): return 0
++    opened = [it for it in items if it.get("status") == "open"]
++    closed = [it for it in items if it.get("status") != "open"]
++    keep = opened[-cap:]
++    room = cap - len(keep)
++    if room > 0:
++        keep += closed[-room:]
++    keep.sort(key=num)
++    rows = [list(MEMORY_HEADER)]
++    for it in keep:
++        rows.append([it.get("id"), it.get("ts") or "", it.get("by") or "", it.get("scope") or "", it.get("status") or "", it.get("text") or "", it.get("done_ts") or ""])
++    while len(rows) < MEMORY_SHEET_ROWS:
++        rows.append([""] * len(MEMORY_HEADER))
++    return rows, len(items) - len(keep)
++
+ def memory_load():
+     items = []
+     try:
+@@ -1123,6 +1287,11 @@ OUTBOX = os.path.join(STATE, "tg_outbox"); SENT_LOG = os.path.join(LOGS, "tg_sen
+ def _sha(t): 
+     import hashlib; return hashlib.sha256(t.encode("utf-8")).hexdigest()
+ def _biz_id(c):
++    """Действующее business-подключение. После переподключения бота у него новый id, а старые сообщения хранят старый,
++    поэтому сначала таблица подключений (включенное и самое свежее), и только если она пуста - последнее сообщение."""
++    r = c.execute("SELECT id FROM business_connections ORDER BY is_enabled DESC, updated DESC LIMIT 1").fetchone()
++    if r and r["id"]:
++        return r["id"]
+     r = c.execute("SELECT business_connection_id b, MAX(ts) t FROM messages WHERE business_connection_id IS NOT NULL").fetchone()
+     return r["b"] if r and r["b"] else None
+ def _resolve_send_chat(c, spec):
+@@ -1250,6 +1419,10 @@ def cmd_send_approved(a):
+     print(f"SENT ({_who_line(mode)}) draft {d['draft_id']} to chat {d['chat_id']} message_id={d['message_id']} at {now}")
+ 
+ def cmd_alert_owner(a):
++    if a.clear:
++        print("CLEARED" if clear_owner_alert(a.reason) else "NONE")
++        return
++    if not a.detail: sys.exit("ERROR: --detail is required (or --clear)")
+     sent, err = notify_owner(a.reason, a.detail)
+     print(f"{'SENT' if sent else 'NOT_SENT'}: {err or 'ok'}")
+ 
+@@ -1270,7 +1443,8 @@ def main():
+     sp.add_parser("bizconn")
+     x = sp.add_parser("send-draft"); x.add_argument("--chat", required=True); x.add_argument("--text-file", required=True); x.add_argument("--by", required=True)
+     x = sp.add_parser("send-approved", help="ТОЛЬКО КЛЕО после явного да Вики"); x.add_argument("--draft", required=True); x.add_argument("--approval", required=True); x.add_argument("--dry-run", action="store_true")
+-    x = sp.add_parser("alert-owner", help="служебный сигнал Вике, не клиентское сообщение"); x.add_argument("--reason", required=True); x.add_argument("--detail", required=True)
++    x = sp.add_parser("alert-owner", help="служебный сигнал Вике, не клиентское сообщение"); x.add_argument("--reason", required=True); x.add_argument("--detail")
++    x.add_argument("--clear", action="store_true", help="причина прошла: убрать тревогу из открытых")
+     x = sp.add_parser("memory"); ms = x.add_subparsers(dest="mem_cmd", required=True)
+     a1 = ms.add_parser("add"); a1.add_argument("--by", required=True); a1.add_argument("--text", required=True); a1.add_argument("--scope", help="кому видно, по умолчанию автор"); a1.add_argument("--all", action="store_true", help="видно всем ботам")
+     d1 = ms.add_parser("done"); d1.add_argument("--id", required=True, type=int)
+diff --git a/shared-tools/tg_bot_run.sh b/shared-tools/tg_bot_run.sh
+index b11895f..b28dfd1 100755
+--- a/shared-tools/tg_bot_run.sh
++++ b/shared-tools/tg_bot_run.sh
+@@ -1,24 +1,43 @@
+ #!/bin/bash
+ # Supervisor for the tg_bot.py collector. Usage: ./tg_bot_run.sh start|stop|status|loop
+-# start = background (nohup, restarts after crash). Needs env TG_EVA_READER_BOT_TOKEN. Double start is blocked by locks.
+-cd "$(dirname "$0")"; mkdir -p state logs
++# start = background (nohup, restarts after a crash). Double start is blocked by locks.
++# Pause before a restart grows 5s, 10s, 20s ... up to 5 min, and drops back to 5s after 10 min of normal work:
++# a revoked token or a dead proxy no longer means several restarts per second and a growing log.
++# Token: env TG_EVA_READER_BOT_TOKEN or the box secrets file (box_env.py). Each restart reads it again.
++cd "$(dirname "$0")" || exit 1
++mkdir -p state logs
+ PY=./pyenv/bin/python; [ -x "$PY" ] || PY=python3
++SELF=./$(basename "$0")
+ SUP_LOCK=state/tg_supervisor.lock
++COL_LOCK=state/tg_collector.lock
++
++have_token() { [ -n "$TG_EVA_READER_BOT_TOKEN" ] || "$PY" box_env.py has TG_EVA_READER_BOT_TOKEN >/dev/null 2>&1; }
++locks_free() { flock -n "$SUP_LOCK" true 2>/dev/null && flock -n "$COL_LOCK" true 2>/dev/null; }
++
+ case "$1" in
+   start)
+-    [ -n "$TG_EVA_READER_BOT_TOKEN" ] || { echo "ERROR: env TG_EVA_READER_BOT_TOKEN is not set"; exit 1; }
++    have_token || { echo "ERROR: no token: env TG_EVA_READER_BOT_TOKEN is empty and the secrets file has none (run tg_ensure.sh in an agent session)"; exit 1; }
+     if ! flock -n "$SUP_LOCK" true 2>/dev/null; then echo "already running"; exit 0; fi
+-    nohup setsid "$0" loop >> logs/tg_bot_supervisor.log 2>&1 < /dev/null &
+-    sleep 3; $PY tg_bot.py health ;;
++    nohup setsid "$SELF" loop >> logs/tg_bot_supervisor.log 2>&1 < /dev/null 8>&- 9>&- &
++    sleep 3; "$PY" tg_bot.py health ;;
+   loop)
+     exec 9>"$SUP_LOCK"; flock -n 9 || { echo "supervisor already running"; exit 0; }
+     echo "$(date '+%F %T') supervisor start pid $$"
++    delay=5
+     while true; do
+-      $PY tg_bot.py collect; rc=$?
+-      echo "$(date '+%F %T') collector exited rc=$rc"
++      t0=$(date +%s)
++      "$PY" tg_bot.py collect 9>&-; rc=$?
++      ran=$(( $(date +%s) - t0 ))
++      [ "$ran" -ge 600 ] && delay=5
++      echo "$(date '+%F %T') collector exited rc=$rc after ${ran}s, restart in ${delay}s"
++      sleep "$delay" 9>&-
++      delay=$(( delay * 2 )); [ "$delay" -gt 300 ] && delay=300
+     done ;;
+   stop)
+-    pkill -f "tg_bot_run.sh loop" ; pkill -f "tg_bot.py collect"; echo stopped ;;
+-  status) $PY tg_bot.py health ;;
++    pkill -f "tg_bot_run.sh loop"; pkill -f "tg_bot.py collect"
++    for i in 1 2 3 4 5 6 7 8 9 10; do locks_free && { echo stopped; exit 0; }; sleep 1; done
++    pkill -KILL -f "tg_bot_run.sh loop"; pkill -KILL -f "tg_bot.py collect"; sleep 1
++    if locks_free; then echo stopped; else echo "WARNING: stopped, but a lock is still held (state/tg_supervisor.lock or state/tg_collector.lock)"; exit 1; fi ;;
++  status) "$PY" tg_bot.py health ;;
+   *) echo "usage: $0 start|stop|status"; exit 1 ;;
+ esac
+diff --git a/shared-tools/tg_deploy.sh b/shared-tools/tg_deploy.sh
+new file mode 100755
+index 0000000..57ed3b8
+--- /dev/null
++++ b/shared-tools/tg_deploy.sh
+@@ -0,0 +1,219 @@
++#!/bin/bash
++# Ручная выкладка кода на бокс. Автообновления с GitHub больше нет (06.12.2026): код на боксе меняется только этим скриптом.
++# Запускает агент по просьбе Вики, в сессии агента на боксе:
++#   bash /workspace/src/vikki-grok-bot/shared-tools/tg_deploy.sh --fetch   скачать main, показать план и прогнать тесты, ничего не менять
++#   bash /workspace/src/vikki-grok-bot/shared-tools/tg_deploy.sh --apply   выложить то, что показал план, и перезапустить процессы
++#   bash /workspace/shared-tools/tg_deploy.sh --rollback                    вернуть файлы из последней копии и перезапустить
++# Без ключей - только план. --allow-skip: выложить, даже если часть правок не легла (SKIP); без него --apply откажет.
++# Что ставится: правки shared-tools/deploy/*.patch по порядку имен, которых еще нет в state/deploy_applied.txt.
++# Правка накладывается на файл бокса (git apply), а не копированием файла целиком: местные отличия бокса
++# (настоящие значения вместо заглушек публичной копии, правки ботов в других местах файла) остаются.
++# Правка не легла - SKIP, файл не трогается. Новая версия сначала собирается во временной папке:
++# проверка синтаксиса, test_reliability.py без ключей. Замена через mv: работающие скрипты дочитывают старую версию.
++# Копия заменяемых файлов: backup/deploy-<время>/. Секреты не печатаются. Лог: logs/deploy.log
++# Переменные для проверок: TG_DEPLOY_SRC (папка репозитория), TG_DEPLOY_DST (папка инструментов), TG_DEPLOY_NO_RESTART=1.
++SECRET_VARS="TG_EVA_READER_BOT_TOKEN TG_EVA_READER_BOT_ID TG_ALERT_CHAT_ID YANDEX_MAIL_USER YANDEX_VU_APP_PASSWORD YANDEX_VU_CALENDAR_APP_PASSWORD TG_API_ID TG_API_HASH KLABS_API_BASE KLABS_TOKEN GDRIVE_ACCESS_TOKEN BOX_SECRETS_PREFER_FILE"
++WORK=""
++trap '[ -n "$WORK" ] && rm -rf "$WORK"' EXIT
++
++main() {
++  local mode=plan fetch=0 allow_skip=0 arg
++  for arg in "$@"; do
++    case "$arg" in
++      --fetch) fetch=1 ;;
++      --apply) mode=apply ;;
++      --rollback) mode=rollback ;;
++      --allow-skip) allow_skip=1 ;;
++      -h|--help) awk 'NR > 1 && /^#/ { print; next } NR > 1 { exit }' "$0"; return 0 ;;
++      *) echo "ERROR: unknown option $arg (--fetch, --apply, --rollback, --allow-skip)"; return 2 ;;
++    esac
++  done
++  command -v git >/dev/null 2>&1 || { echo "ERROR: no git on this machine"; return 1; }
++  local self_dir src dst
++  self_dir=$(cd "$(dirname "$0")" && pwd)
++  if [ -n "$TG_DEPLOY_SRC" ]; then src=$TG_DEPLOY_SRC
++  elif [ -d "$self_dir/../.git" ] && [ -d "$self_dir/deploy" ]; then src=$(cd "$self_dir/.." && pwd)
++  else src=/workspace/src/vikki-grok-bot; fi
++  dst=${TG_DEPLOY_DST:-/workspace/shared-tools}
++  [ -d "$dst" ] || { echo "ERROR: no $dst"; return 1; }
++  mkdir -p "$dst/state" "$dst/logs" "$dst/backup"
++  local PY="$dst/pyenv/bin/python"; [ -x "$PY" ] || PY=python3
++  local T=""; command -v timeout >/dev/null 2>&1 && T="timeout"
++
++  exec 9>"$dst/state/deploy.lock"
++  flock -n 9 || { echo "ERROR: another deploy is running"; return 1; }
++
++  if [ "$fetch" = 1 ]; then
++    [ "$mode" = plan ] || { echo "ERROR: --fetch only shows the plan: first --fetch, read the plan, then --apply"; return 2; }
++    if [ ! -d "$src/.git" ]; then
++      ${T:+$T 180} git clone -q --depth 1 https://github.com/vikkyduck/vikki-grok-bot.git "$src" || { echo "ERROR: git clone failed"; return 1; }
++    else
++      ${T:+$T 120} git -C "$src" fetch -q --depth 1 origin main || { echo "ERROR: git fetch failed (network?)"; return 1; }
++      git -C "$src" reset -q --hard origin/main || { echo "ERROR: git reset failed"; return 1; }
++    fi
++    exec 9>&-
++    exec bash "$src/shared-tools/tg_deploy.sh"   # план показывает уже свежая версия скрипта
++  fi
++
++  if [ "$mode" = rollback ]; then rollback "$dst"; return $?; fi
++
++  local pdir="$src/shared-tools/deploy" applied="$dst/state/deploy_applied.txt"
++  local commit; commit=$(git -C "$src" log -1 --format='%h %ci %s' 2>/dev/null | cut -c1-120)
++  echo "# исходник: $src (${commit:-нет git})"
++  echo "# бокс:     $dst"
++  local p name names=""
++  for p in "$pdir"/*.patch; do
++    [ -e "$p" ] || continue
++    name=$(basename "$p")
++    if grep -qxF "$name" "$applied" 2>/dev/null; then echo "# уже стоит: $name"; continue; fi
++    names="$names $name"
++  done
++  if [ -z "$names" ]; then echo "NOTHING: все правки из $pdir уже стоят"; return 0; fi
++
++  WORK=$(mktemp -d "${TMPDIR:-/tmp}/tg-deploy.XXXXXX") || return 1
++  mkdir -p "$WORK/new" "$WORK/parts"
++  local f
++  for f in "$dst"/*; do [ -f "$f" ] && cp -p "$f" "$WORK/new/"; done
++
++  # 1) накладываем правки на копию файлов бокса, по одному файлу
++  local part target n_apply=0 n_skip=0 n_already=0 report="" changed="" err
++  for name in $names; do
++    mkdir -p "$WORK/parts/$name"
++    awk -v dir="$WORK/parts/$name" '
++      /^diff --git / { n++; f = sprintf("%s/%03d.patch", dir, n); t = substr($3, 3)
++                       if (t ~ /^shared-tools\//) sub(/^shared-tools\//, "", t); else t = "OUTSIDE:" t
++                       nf = sprintf("%s/%03d.name", dir, n); print t > nf; close(nf) }
++      n { print > f }' "$pdir/$name"
++    for part in "$WORK/parts/$name"/*.patch; do
++      [ -e "$part" ] || continue
++      target=$(cat "${part%.patch}.name")
++      case "$target" in
++        OUTSIDE:*|*/*|"")
++          report="$report
++SKIP     $target ($name): не файл папки shared-tools"; n_skip=$((n_skip + 1)); continue ;;
++      esac
++      if err=$(cd "$WORK/new" && GIT_CEILING_DIRECTORIES="$WORK" git apply -p2 --check "$part" 2>&1); then
++        (cd "$WORK/new" && GIT_CEILING_DIRECTORIES="$WORK" git apply -p2 "$part") || { echo "ERROR: git apply failed after a good check: $target"; return 1; }
++        report="$report
++APPLY    $target ($name)"; n_apply=$((n_apply + 1))
++      elif (cd "$WORK/new" && GIT_CEILING_DIRECTORIES="$WORK" git apply -p2 -R --check "$part" >/dev/null 2>&1); then
++        report="$report
++ALREADY  $target ($name)"; n_already=$((n_already + 1))
++      else
++        report="$report
++SKIP     $target ($name): правка не ложится на файл бокса, нужен ручной разбор: $(printf '%s' "$err" | head -n 2 | tr '\n' ' ' | cut -c1-160)"
++        n_skip=$((n_skip + 1))
++      fi
++    done
++  done
++  for f in "$WORK/new"/*; do
++    [ -f "$f" ] || continue
++    name=$(basename "$f")
++    cmp -s "$f" "$dst/$name" 2>/dev/null || changed="$changed $name"
++  done
++  for f in "$dst"/*; do
++    [ -f "$f" ] && [ ! -e "$WORK/new/$(basename "$f")" ] && echo "NOTE: правка удаляет $(basename "$f"), на боксе файл оставлен"
++  done
++  echo "# правки:$names"
++  printf '%s\n' "$report" | sed '/^$/d'
++  echo "# итог: применить $n_apply, уже стоит $n_already, SKIP $n_skip. Изменятся файлы:${changed:- нет}"
++
++  # 2) проверки новой версии целиком, без ключей
++  local bad=0 v unset_args=""
++  for name in $changed; do
++    case "$name" in
++      *.sh) bash -n "$WORK/new/$name" 2>"$WORK/err" || { echo "FAIL syntax $name: $(head -n 1 "$WORK/err")"; bad=1; } ;;
++      *.py) "$PY" -c 'import sys; compile(open(sys.argv[1], encoding="utf-8").read(), sys.argv[1], "exec")' "$WORK/new/$name" 2>"$WORK/err" \
++              || { echo "FAIL syntax $name: $(tail -n 1 "$WORK/err")"; bad=1; } ;;
++    esac
++  done
++  for v in $SECRET_VARS; do unset_args="$unset_args -u $v"; done
++  if [ -f "$WORK/new/test_reliability.py" ]; then
++    mkdir -p "$WORK/nosecrets"
++    # shellcheck disable=SC2086
++    if (cd "$WORK/new" && env $unset_args BOX_SECRETS_FILE="$WORK/nosecrets/none.env" TG_GDRIVE_TOKEN_FILE="$WORK/nosecrets/none" \
++          TG_ALERT_CHAT_FILE="$WORK/nosecrets/none" TG_SECRETS_DIR="$WORK/nosecrets" ${T:+$T 300} "$PY" test_reliability.py > "$WORK/test.out" 2>&1); then
++      echo "tests: OK ($(grep -c '^OK' "$WORK/test.out") проверок)"
++    else
++      echo "tests: FAIL"; grep -E '^(FAIL|Traceback|  File|[A-Za-z]+Error)' "$WORK/test.out" | head -n 15; bad=1
++    fi
++  else
++    echo "tests: нет test_reliability.py"
++  fi
++  if [ "$bad" != 0 ]; then
++    echo "REFUSED: проверки не прошли, на боксе ничего не менялось"
++    log_line "$dst" "$mode FAIL checks:$names"
++    return 1
++  fi
++  if [ "$mode" = plan ]; then
++    echo "PLAN OK. Выложить: bash $src/shared-tools/tg_deploy.sh --apply$([ "$n_skip" -gt 0 ] && echo ' --allow-skip')"
++    return 0
++  fi
++  if [ "$n_skip" -gt 0 ] && [ "$allow_skip" = 0 ]; then
++    echo "REFUSED: есть SKIP. Покажи список Вике. Выложить остальное: --apply --allow-skip"
++    return 1
++  fi
++  if [ "$n_skip" -gt 0 ]; then
++    { echo "# $(date '+%F %T') выложено без этих правок, нужен ручной разбор:"; printf '%s\n' "$report" | grep '^SKIP'; } >> "$dst/state/deploy_skipped.txt"
++  fi
++  if [ -z "$changed" ]; then
++    printf '%s\n' $names >> "$applied"
++    log_line "$dst" "apply: nothing to copy:$names"
++    echo "NOTHING to copy: на боксе уже то же самое, правки отмечены как стоящие"
++    return 0
++  fi
++
++  # 3) копия старых файлов, замена через mv, отметка, перезапуск
++  local bk; bk="$dst/backup/deploy-$(date +%Y%m%d-%H%M%S)"
++  mkdir -p "$bk" || return 1
++  for name in $changed; do
++    if [ -e "$dst/$name" ]; then cp -p "$dst/$name" "$bk/$name"; else echo "$name" >> "$bk/created.txt"; fi
++  done
++  printf '%s\n' $names > "$bk/patches.txt"
++  for name in $changed; do
++    cp -p "$WORK/new/$name" "$dst/.$name.deploy-tmp" && mv -f "$dst/.$name.deploy-tmp" "$dst/$name" \
++      || { echo "ERROR: could not install $name. Откат: bash $dst/tg_deploy.sh --rollback"; return 1; }
++  done
++  printf '%s\n' $names >> "$applied"
++  log_line "$dst" "apply ok:$names files:$changed skip=$n_skip backup=$(basename "$bk") src=${commit%% *}"
++  echo "INSTALLED:$changed"
++  echo "копия старых файлов: $bk (откат: bash $dst/tg_deploy.sh --rollback)"
++  if [ "$TG_DEPLOY_NO_RESTART" = 1 ]; then echo "restart: пропущен (TG_DEPLOY_NO_RESTART=1)"; return 0; fi
++  echo "restart: tg_ensure.sh --restart"
++  bash "$dst/tg_ensure.sh" --restart 9>&-
++}
++
++log_line() { echo "$(date '+%F %T') $2" >> "$1/logs/deploy.log"; }
++
++rollback() {
++  local dst=$1 bk name f
++  bk=$(ls -1d "$dst"/backup/deploy-* 2>/dev/null | grep -v '\.rolled-back$' | tail -n 1)
++  [ -n "$bk" ] || { echo "NOTHING: нет копий в $dst/backup"; return 1; }
++  echo "# откат из $bk"
++  # остановить процессы, пока стоит новая версия: старый tg_ensure.sh останавливать не умеет
++  if [ "$TG_DEPLOY_NO_RESTART" != 1 ] && grep -q -- '--stop' "$dst/tg_ensure.sh" 2>/dev/null; then
++    bash "$dst/tg_ensure.sh" --stop 9>&- || echo "WARNING: остановились не все процессы"
++  fi
++  for f in "$bk"/*; do
++    [ -f "$f" ] || continue
++    name=$(basename "$f")
++    case "$name" in patches.txt|created.txt|*.created-by-deploy) continue ;; esac
++    cp -p "$f" "$dst/.$name.rb-tmp" && mv -f "$dst/.$name.rb-tmp" "$dst/$name" && echo "RESTORED $name"
++  done
++  if [ -f "$bk/created.txt" ]; then
++    while read -r name; do
++      [ -n "$name" ] && [ -e "$dst/$name" ] && mv -f "$dst/$name" "$bk/$name.created-by-deploy" && echo "MOVED new file $name -> $(basename "$bk")/"
++    done < "$bk/created.txt"
++  fi
++  if [ -f "$bk/patches.txt" ] && [ -f "$dst/state/deploy_applied.txt" ]; then
++    grep -vxF -f "$bk/patches.txt" "$dst/state/deploy_applied.txt" > "$dst/state/deploy_applied.txt.tmp"
++    mv -f "$dst/state/deploy_applied.txt.tmp" "$dst/state/deploy_applied.txt"
++  fi
++  mv "$bk" "$bk.rolled-back"
++  log_line "$dst" "rollback from $(basename "$bk")"
++  if [ "$TG_DEPLOY_NO_RESTART" = 1 ]; then echo "restart: пропущен (TG_DEPLOY_NO_RESTART=1)"; return 0; fi
++  if grep -q -- '--restart' "$dst/tg_ensure.sh" 2>/dev/null; then bash "$dst/tg_ensure.sh" --restart 9>&-
++  else bash "$dst/tg_ensure.sh" 9>&-; fi
++}
++
++main "$@"; exit $?
+diff --git a/shared-tools/tg_ensure.sh b/shared-tools/tg_ensure.sh
+index ff19169..ceb1915 100755
+--- a/shared-tools/tg_ensure.sh
++++ b/shared-tools/tg_ensure.sh
+@@ -1,14 +1,94 @@
+ #!/bin/bash
+-# Идемпотентный автоподъем (новый файл 02.12.2026, Варвар). Cron/systemd/supervisor на коробке нет: после перезагрузки или замены коробки сами процессы не поднимутся.
+-# Этот скрипт безопасно вызывать откуда угодно и сколько угодно раз (начало любой сессии бота, любая routine, ручной запуск):
+-# если сторож tg_watchdog.sh жив - ничего не делает. Если нет - запускает его, а сторож за ~секунды поднимет сборщик и цикл обхода (оба под flock, дублей не будет).
+-# Нужна env TG_EVA_READER_BOT_TOKEN (в сессиях агентов она есть). Токен не печатается. Лог: logs/ensure.log
++# Идемпотентный автоподъем (новый файл 02.12.2026, Варвар; 06.12.2026: ключи в файл, починка блокировок, --restart).
++# Cron/systemd/supervisor на коробке нет: после перезагрузки или замены коробки сами процессы не поднимутся.
++# Первая строка каждой рутины и любой сессии бота: bash /workspace/shared-tools/tg_ensure.sh (безопасно сколько угодно раз).
++# 1) Сохраняет ключи из env этой сессии в файл секретов (box_env.py save, права 600, значения не печатаются).
++#    Фоновые процессы берут ключи из этого файла при каждом запуске, поэтому новый ключ из настроек Grok
++#    доходит до них без перезапуска бокса.
++# 2) Сторож жив - больше ничего не делает. Нет - поднимает сборщик, цикл обхода и сторожа.
++#    Если сторожа нет, а его блокировку держат старые процессы (так было до 06.12: дети наследовали блокировку),
++#    останавливает их и поднимает все заново. Раньше в этом случае скрипт писал "watchdog started", а сторож не стартовал.
++# --restart: остановить сторожа, цикл обхода и сборщик и поднять заново (после выкладки кода, tg_deploy.sh делает это сам).
++# --stop: только остановить все три (откат выкладки).
++# Лог: logs/ensure.log
+ cd "$(dirname "$0")" || exit 1
+ mkdir -p logs state
+-if pgrep -f '[t]g_watchdog.sh' >/dev/null 2>&1; then echo "watchdog alive"; exit 0; fi
+-exec 8>state/tg_ensure.lock; flock -n 8 || { echo "ensure already running"; exit 0; }
+-pgrep -f '[t]g_watchdog.sh' >/dev/null 2>&1 && { echo "watchdog alive"; exit 0; }
+-[ -n "$TG_EVA_READER_BOT_TOKEN" ] || { echo "$(date '+%F %T') ensure: NO TOKEN env, cannot start" >> logs/ensure.log; echo "ERROR: env TG_EVA_READER_BOT_TOKEN is not set"; exit 1; }
+-echo "$(date '+%F %T') ensure: watchdog not running, starting" >> logs/ensure.log
+-nohup setsid ./tg_watchdog.sh >/dev/null 2>&1 8>&- < /dev/null &
+-sleep 3; echo "watchdog started"
++PY=./pyenv/bin/python; [ -x "$PY" ] || PY=python3
++LOCKS="state/tg_watchdog.lock state/tg_poll_loop.lock state/tg_supervisor.lock state/tg_collector.lock"
++log() { echo "$(date '+%F %T') ensure: $*" >> logs/ensure.log; }
++lock_free() { flock -n "$1" true 2>/dev/null; }
++watchdog_alive() { pgrep -f 'tg_watchdog\.sh' >/dev/null 2>&1 && ! lock_free state/tg_watchdog.lock; }
++
++holders() {  # pid процессов, у которых открыт файл блокировки (Linux /proc): осиротевшие sleep и прочее
++  local target
++  target=$(readlink -f "$1" 2>/dev/null) || return 0
++  find /proc/[0-9]*/fd -maxdepth 1 -lname "$target" 2>/dev/null | cut -d/ -f3 | sort -u | grep -vx "$$"
++}
++
++stop_all() {
++  local pid i l p busy
++  log "stop all ($1)"
++  for pid in $(pgrep -f 'tg_watchdog\.sh'); do kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null; done
++  pid=$(pgrep -f 'tg_poll_loop\.sh' | head -n 1)
++  if [ -n "$pid" ]; then kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null; fi
++  ./tg_bot_run.sh stop >/dev/null 2>&1
++  for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
++    busy=""
++    for l in $LOCKS; do lock_free "$l" || busy="$busy $l"; done
++    [ -z "$busy" ] && return 0
++    if [ "$i" -ge 3 ]; then
++      for l in $busy; do for p in $(holders "$l"); do kill -TERM "$p" 2>/dev/null; done; done
++    fi
++    sleep 1
++  done
++  log "stop all: still held:$busy"
++  echo "WARNING: still held:$busy"
++  return 1
++}
++
++# 1) ключи этой сессии -> файл секретов
++"$PY" box_env.py save >> logs/ensure.log 2>&1 || log "secrets save failed (box_env.py)"
++
++if [ "$1" = "--stop" ]; then   # только остановить (откат выкладки, ручной разбор), сторож не поднимется до следующего запуска
++  exec 8>state/tg_ensure.lock; flock -w 60 8 || { echo "ensure already running"; exit 1; }
++  stop_all "--stop" && echo "stopped"; exit $?
++fi
++restart=0; [ "$1" = "--restart" ] && restart=1
++if [ "$restart" = 0 ] && watchdog_alive; then echo "watchdog alive"; exit 0; fi
++
++exec 8>state/tg_ensure.lock
++if [ "$restart" = 1 ]; then flock -w 60 8; else flock -n 8; fi || { echo "ensure already running"; exit 0; }
++if [ "$restart" = 0 ] && watchdog_alive; then echo "watchdog alive"; exit 0; fi
++
++if [ "$restart" = 1 ]; then
++  stop_all "--restart"
++elif ! lock_free state/tg_watchdog.lock; then
++  stop_all "no watchdog, but its lock is held by leftover processes"
++fi
++
++if [ -z "$TG_EVA_READER_BOT_TOKEN" ] && ! "$PY" box_env.py has TG_EVA_READER_BOT_TOKEN 2>/dev/null; then
++  log "NO TOKEN in env and in the secrets file, cannot start"
++  echo "ERROR: no TG_EVA_READER_BOT_TOKEN in env or in the secrets file"; exit 1
++fi
++
++# 2) поднимаем по порядку сами, чтобы сторож на первом круге не слал Вике тревогу о плановом запуске
++export BOX_SECRETS_PREFER_FILE=1   # фоновым процессам главнее файл секретов: их env устареет
++log "starting collector, poll loop, watchdog"
++lock_free state/tg_supervisor.lock && ./tg_bot_run.sh start >> logs/ensure.log 2>&1 8>&-
++if lock_free state/tg_poll_loop.lock; then nohup setsid ./tg_poll_loop.sh >/dev/null 2>&1 < /dev/null 8>&- & fi
++nohup setsid ./tg_watchdog.sh >/dev/null 2>&1 < /dev/null 8>&- &
++sleep 3
++if ! watchdog_alive; then
++  log "watchdog did not start"
++  echo "ERROR: watchdog did not start, see logs/ensure.log and logs/watchdog.log"; exit 1
++fi
++echo "watchdog started"
++if [ "$restart" = 1 ]; then
++  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
++    line=$(./tg_bot_run.sh status 2>/dev/null 8>&- | head -n 1)
++    case "$line" in OK*) break ;; esac
++    sleep 3
++  done
++  echo "collector: ${line:-нет ответа health}"
++  case "$line" in OK*) ;; *) exit 2 ;; esac
++fi
+diff --git a/shared-tools/tg_poll.py b/shared-tools/tg_poll.py
+index 0cef144..20dbc0c 100755
+--- a/shared-tools/tg_poll.py
++++ b/shared-tools/tg_poll.py
+@@ -6,8 +6,8 @@
+ Его сдвигает check (по показанным строкам) или явный ack после разбора. Пока курсор стоит, сигнал повторяется.
+ Секрет и URL читаются из файлов внутри скрипта, нигде не печатаются и не логируются. Лог: logs/poll_loop.log, только счетчики, без текстов.
+ Использование: tg_poll.py once [--force] [--test] [--per-bot N] [--dry-run]
+-              tg_poll.py ack --bot ИМЯ --rowid N"""
+-import argparse, fcntl, json, os, re, sys, time, urllib.request, urllib.error
++              tg_poll.py ack --bot ИМЯ --rowid N      (чаты без хозяина: --bot unowned)"""
++import argparse, fcntl, json, os, re, shlex, sys, time, urllib.request, urllib.error
+ from datetime import datetime
+ from types import SimpleNamespace
+ 
+@@ -19,7 +19,9 @@ SECRETS = os.environ.get("TG_SECRETS_DIR", "/workspace/shared-data/secrets")
+ POLL_LOG = os.path.join(T.LOGS, "poll_loop.log")
+ BOTS_FALLBACK = ["Ника", "Варвар", "Соня", "Зоя", "Вера"]  # только если в allowlist нет ключа bots
+ UNOWNED = "без хозяина"
++UNOWNED_ALIASES = ("unowned", "triage", "без-хозяина", "без_хозяина", "безхозяина")   # имя с пробелом ломает команду в оболочке
+ MAX_BODY = 20000
++MEM_RESERVE = 2500   # место в теле под открытые заметки памяти, чтобы тело с памятью не выходило за MAX_BODY
+ TEXT_CAP = 300
+ 
+ def log(msg):
+@@ -115,7 +117,7 @@ def build(groups, cmap, own, ure, mre, private, per_bot=0):
+     ng = len([n for n in active if n not in OWN_HOOKS]) or 1
+     def size_of_one(x): return len(json.dumps(x, ensure_ascii=False).encode("utf-8")) + 2
+     for name, g in active.items():
+-        share = (MAX_BODY - 800) if name in OWN_HOOKS else (MAX_BODY - 600 - 200 * ng) // ng
++        share = (MAX_BODY - 800 - MEM_RESERVE) if name in OWN_HOOKS else (MAX_BODY - 600 - 200 * ng - MEM_RESERVE) // ng
+         rows = g["rows"][-per_bot:] if per_bot else g["rows"]
+         chunks, cur, size = [], [], 0
+         for r in rows:
+@@ -190,6 +192,7 @@ def alert_note(res):
+             prev = hooks.pop(hook, None)
+             if prev and int(prev.get("count") or 0) >= ALERT_AFTER:
+                 log(f"ALERT cleared hook={hook}")
++                T.clear_owner_alert("poll-" + hook)
+             continue
+         code = str(st if st is not None else inf)
+         prev = hooks.get(hook) or {}
+@@ -206,6 +209,37 @@ def alert_note(res):
+                 )
+     alert_save(data)
+ 
++MEMORY_NOTE = ("Открытые решения с прошлых разов: all - общие для всех ботов, остальное - заметки самого бота. "
++               "Новое: tg_bot.py memory add --by ИМЯ --text \"...\". Сделанное: tg_bot.py memory done --id N. Секреты и тексты чужих сообщений сюда не писать.")
++
++def _size(x):
++    return len(json.dumps(x, ensure_ascii=False).encode("utf-8"))
++
++def memory_block(names, budget):
++    """Открытые заметки для ботов сигнала в пределах budget байт: общие (scope all) один раз, а не у каждого бота,
++    затем свои заметки каждого бота, новые раньше старых. Возвращает (memory, сколько заметок не влезло)."""
++    def short(it): return {"id": it["id"], "by": it.get("by"), "text": it.get("text")}
++    groups = [("all", [it for it in T.memory_open(None, 10**6) if (it.get("scope") or "all") == "all"][-8:])]
++    groups += [(n, [it for it in T.memory_open(n, 10**6) if (it.get("scope") or "all") == n][-8:]) for n in names]
++    out, used, left = {}, 2, 0
++    for key, items in groups:
++        for it in reversed(items):
++            s = _size(short(it)) + 2 + (0 if key in out else _size(key) + 4)
++            if used + s > budget:
++                left += 1
++                continue
++            out.setdefault(key, []).insert(0, short(it)); used += s
++    return out, left
++
++def attach_memory(body, names):
++    budget = MAX_BODY - _size(body) - _size(MEMORY_NOTE) - 300
++    mem, left = memory_block(names, max(budget, 0))
++    if mem:
++        body["memory"] = mem
++        body["memory_note"] = MEMORY_NOTE
++    if left:
++        body["memory_more"] = f"еще {left} открытых заметок не влезло в сигнал: tg_bot.py memory list --bot ИМЯ"
++
+ PENDING = "poll_pending.json"
+ 
+ def pending_path():
+@@ -282,15 +316,13 @@ def once(a):
+             retry = {}
+             for n in names:
+                 rid = plan[n]["last_rids"][rnd]
+-                ack[n] = {"rowid": rid, "cmd": f"tg_poll.py ack --bot {n} --rowid {rid}"}
++                ack[n] = {"rowid": rid, "cmd": f"tg_poll.py ack --bot {ack_name(n)} --rowid {rid}"}
+                 cur = int(T.cursor_get(poll_cursor_name(n)).get("rowid") or 0)
+                 prev = int((pend.get(n) or {}).get("rowid") or 0)
+                 if prev > cur:
+                     retry[n] = True
+             body["ack"] = ack
+             body["ack_note"] = "Курсор не сдвинут, пока разбор не закрыт (check по показанным строкам или ack). Повтор значит, что прошлый разбор не закрыт: не дублируй черновики."
+-            body["memory"] = {n: [{"id": it["id"], "by": it.get("by"), "text": it.get("text")} for it in T.memory_open(n, 8)] for n in names}
+-            body["memory_note"] = "Открытые решения с прошлых разов. Новое: tg_bot.py memory add --by ИМЯ --text \"...\". Сделанное: tg_bot.py memory done --id N. Секреты и тексты чужих сообщений сюда не писать."
+             if retry:
+                 body["retry"] = retry
+             tot = max(len(plan[n]["chunks"]) for n in names)
+@@ -299,6 +331,7 @@ def once(a):
+                 cr = {n: plan[n]["carried"] for n in names if plan[n]["carried"] and rnd + 1 == len(plan[n]["chunks"])}
+                 if cr: body["carried"] = cr; body["note"] = "остаток сообщений придет следующим циклом, ничего не потеряно"
+             if a.test: body["test"] = True
++            attach_memory(body, names)   # последним: память получает только то место, что осталось до MAX_BODY
+             st, inf = post(body, hook)
+             res[hook] = (st, inf)
+             if _is2xx(st):
+@@ -321,10 +354,18 @@ def once(a):
+     print(f"{'OK' if ok else 'FAIL'}: {summary} post={posts}")
+     return 0 if ok else 3
+ 
++def ack_name(bot):
++    """Имя бота для готовой команды ack в сигнале: без пробелов и безопасно для оболочки."""
++    if bot == UNOWNED:
++        return "unowned"
++    return bot if re.fullmatch(r"[\w.-]+", bot) else shlex.quote(bot)
++
+ def cmd_ack(a):
+-    bot = a.bot
++    bot = (a.bot or "").strip()
+     if bot in ("Варя", "варя", "varya", "Varya"):
+         bot = "Варвар"
++    if bot.lower() in UNOWNED_ALIASES:
++        bot = UNOWNED
+     ok, msg = commit_ack(bot, a.rowid)
+     print(msg)
+     return 0 if ok else 2
+diff --git a/shared-tools/tg_pull_code.sh b/shared-tools/tg_pull_code.sh
+index 985e321..06be662 100755
+--- a/shared-tools/tg_pull_code.sh
++++ b/shared-tools/tg_pull_code.sh
+@@ -1,57 +1,5 @@
+ #!/bin/bash
+-# Pulls code from the public repo, then publishes local memory to a private repo.
+-# The private repo is what gets copied into the Google Sheet. Memory never goes into the public repo.
+-ROOT=/workspace/src/vikki-grok-bot
+-mkdir -p /workspace/src /workspace/shared-tools/state
+-
+-publish_memory() {
+-  command -v gh >/dev/null 2>&1 || return 0
+-  gh auth status >/dev/null 2>&1 || return 0
+-  mem=/workspace/shared-tools/state/memory.jsonl
+-  [ -s "$mem" ] || { echo NONE > /workspace/shared-tools/state/memory-publish.status; return 0; }
+-  if ! gh repo view bot-memory >/dev/null 2>&1; then
+-    gh repo create bot-memory --private --description "private bot memory" --disable-wiki >/dev/null 2>&1 || return 0
+-  fi
+-  pub=/tmp/grok-memory.pub
+-  cat > "$pub" << 'EOF'
+-ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIM7oxNdFLhb3VVMU8TSdOStpm0Tj7FoFcPxKabVkMkc5 grok-memory
+-EOF
+-  gh repo deploy-key list --repo bot-memory 2>/dev/null | grep -q grok-memory || gh repo deploy-key add "$pub" --repo bot-memory --title grok-memory >/dev/null 2>&1 || true
+-  rm -f "$pub"
+-  dir=/workspace/src/bot-memory
+-  if [ ! -d "$dir/.git" ]; then
+-    rm -rf "$dir"
+-    gh repo clone bot-memory "$dir" >/dev/null 2>&1 || return 0
+-  else
+-    git -C "$dir" pull --ff-only >/dev/null 2>&1 || true
+-  fi
+-  cp "$mem" "$dir/memory.jsonl"
+-  date -u +%Y-%m-%dT%H:%M:%SZ > "$dir/updated"
+-  git -C "$dir" add memory.jsonl updated
+-  git -C "$dir" diff --cached --quiet && { echo OK > /workspace/shared-tools/state/memory-publish.status; return 0; }
+-  git -C "$dir" -c user.name='box' -c user.email='box@users.noreply.github.com' commit -m "memory" >/dev/null 2>&1 || return 0
+-  git -C "$dir" push >/dev/null 2>&1 || return 0
+-  echo OK > /workspace/shared-tools/state/memory-publish.status
+-}
+-
+-if [ ! -d "$ROOT/.git" ]; then
+-  git clone --depth 1 https://github.com/vikkyduck/vikki-grok-bot.git "$ROOT" || exit 0
+-else
+-  git -C "$ROOT" fetch --depth 1 origin main || exit 0
+-  git -C "$ROOT" reset --hard origin/main || exit 0
+-fi
+-REV=$(cat "$ROOT/shared-tools/CODE_REV" 2>/dev/null || true)
+-[ -n "$REV" ] || exit 0
+-CUR=$(cat /workspace/shared-tools/state/code_rev 2>/dev/null || true)
+-if [ "$REV" = "$CUR" ]; then
+-  publish_memory || true
+-  exit 0
+-fi
+-cd /workspace/shared-tools
+-for f in tg_bot.py tg_poll.py tg_watchdog.sh test_reliability.py tg_pull_code.sh; do
+-  [ -f "$ROOT/shared-tools/$f" ] && cp "$ROOT/shared-tools/$f" "./$f"
+-done
+-echo "$REV" > state/code_rev
+-./tg_bot_run.sh stop || true
+-./tg_bot_run.sh start || true
+-publish_memory || true
++# Автообновление с GitHub отключено 06.12.2026: push в main больше не выкатывается на бокс сам.
++# Выкладка только вручную и с тестами: shared-tools/tg_deploy.sh.
++# Заглушку не удалять: старый сторож вызывает этот файл каждые 5 минут.
++exit 0
+diff --git a/shared-tools/tg_voice.py b/shared-tools/tg_voice.py
+index 3d731a0..5cea4a1 100755
+--- a/shared-tools/tg_voice.py
++++ b/shared-tools/tg_voice.py
+@@ -3,7 +3,9 @@
+ Шаги: берет из базы сообщения с таким media_type без расшифровки -> getFile -> скачивает во временный файл (state/voice_tmp) ->
+ расшифровывает -> пишет текст в таблицу transcripts и в messages.text в виде "[голосовое 0:42] текст" (только если у сообщения нет своего текста) -> удаляет аудио.
+ Коллектор getUpdates не трогает и не блокирует (отдельный процесс, своя блокировка state/tg_voice.lock). Токен только из env, не печатается и не логируется.
+-Использование: tg_voice.py once [--budget SEC] [--model medium|small|base] [--max-audio SEC] [--chat ID] [--dry-run]   (лог: logs/voice.log, только счетчики и время, без текстов)"""
++Использование: tg_voice.py once [--budget SEC] [--model medium|small|base] [--max-audio SEC] [--chat ID] [--dry-run]   (лог: logs/voice.log, только счетчики и время, без текстов)
++               tg_voice.py retry-failed   вернуть в очередь голосовые, которые не расшифровались (например, пока не было пакета)
++Нет пакета faster-whisper (после обновления бокса): очередь не трогается, попытки не тратятся, код выхода 3 и тревога Вике. Лечится ./setup.sh."""
+ import argparse, fcntl, json, os, sys, time, tempfile
+ BASE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, BASE)
+ import tg_bot as T
+@@ -65,6 +67,15 @@ def run(a):
+     if a.dry_run:
+         for r, m in items: print(f"would transcribe chat={r['chat_id']} msg={r['message_id']} {r['media_type']} {m.get('duration')}s")
+         return
++    try:   # до первой попытки: без пакета расшифровка невозможна, и это не вина голосового, попытки не тратим
++        from faster_whisper import WhisperModel
++    except ImportError as e:
++        log(f"faster-whisper missing ({type(e).__name__}), queue kept: {len(items)}. Run ./setup.sh")
++        T.notify_owner("voice-package", "Голосовые не расшифровываются: на боксе нет пакета faster-whisper (обычно после обновления бокса). "
++                       "Нужно выполнить cd /workspace/shared-tools && ./setup.sh. Очередь сохранена, после установки голосовые расшифруются.")
++        print(f"ERROR: faster-whisper не установлен, голосовые в очереди: {len(items)}. Запусти ./setup.sh", file=sys.stderr)
++        sys.exit(3)
++    T.clear_owner_alert("voice-package")
+     token = os.environ.get(T.TOKEN_ENV)
+     if not token: sys.exit(f"ERROR: env {T.TOKEN_ENV} is not set")
+     api = T.Api(token); started = time.time(); model = None; done = 0; failed = 0
+@@ -82,7 +93,6 @@ def run(a):
+             if not fi.get("file_path"): raise RuntimeError("no file_path")
+             api.download(fi["file_path"], path)
+             if model is None:
+-                from faster_whisper import WhisperModel
+                 model = WhisperModel(a.model, device="cpu", compute_type="int8", cpu_threads=4, download_root=MODEL_DIR)
+             t1 = time.time()
+             segs, info = model.transcribe(path, language="ru", beam_size=a.beam, vad_filter=True, condition_on_previous_text=False)
+@@ -103,9 +113,21 @@ def run(a):
+             except OSError: pass
+     if done or failed: print(f"voice: done={done} failed={failed}")
+ 
++def retry_failed():
++    """Вернуть в очередь голосовые, которые не расшифровались: failed и skipped_killed получают attempts=0."""
++    c = T.open_db()
++    n = c.execute("UPDATE transcripts SET status='failed', attempts=0, updated=? WHERE status IN ('failed','skipped_killed')", (int(time.time()),)).rowcount
++    c.commit()
++    log(f"retry-failed: {n} back in queue")
++    print(f"OK: в очередь возвращено {n}")
++
+ def main():
+     p = argparse.ArgumentParser(description=__doc__); sp = p.add_subparsers(dest="cmd", required=True)
+     x = sp.add_parser("once"); x.add_argument("--budget", type=int, default=240); x.add_argument("--model", default="medium")
+     x.add_argument("--max-audio", type=int, default=900); x.add_argument("--chat"); x.add_argument("--dry-run", action="store_true"); x.add_argument("--beam", type=int, default=5)
+-    run(p.parse_args())
++    sp.add_parser("retry-failed")
++    a = p.parse_args()
++    if a.cmd == "retry-failed":
++        return retry_failed()
++    run(a)
+ if __name__ == "__main__": main()
+diff --git a/shared-tools/tg_watchdog.sh b/shared-tools/tg_watchdog.sh
+index 951b64e..5dc75f8 100755
+--- a/shared-tools/tg_watchdog.sh
++++ b/shared-tools/tg_watchdog.sh
+@@ -5,6 +5,9 @@
+ # (цикл с голосом может идти до ~10 мин, порог 20 мин это учитывает) - считаем цикл зависшим,
+ # останавливаем группу процессов и поднимаем заново (без двойного запуска, flock).
+ # Лог в logs/watchdog.log. Двойной сторож блокирует flock на state/tg_watchdog.lock.
++# 06.12.2026: кода с GitHub сторож больше не тянет (выкладка вручную, tg_deploy.sh).
++# Блокировку сторожа (fd 8) дочерние процессы больше не наследуют: иначе после смерти сторожа ее держали
++# сборщик и цикл обхода, и новый сторож молча не запускался. Тревоги говорят, что сделано на самом деле.
+ cd "$(dirname "$0")" || exit 1
+ mkdir -p logs state
+ PY=./pyenv/bin/python; [ -x "$PY" ] || PY=python3
+@@ -12,7 +15,11 @@ exec 8>state/tg_watchdog.lock
+ flock -n 8 || { echo "watchdog already running"; exit 0; }
+ 
+ alert_owner() {
+-  "$PY" tg_bot.py alert-owner --reason "$1" --detail "$2" >> logs/watchdog.log 2>&1 || true
++  "$PY" tg_bot.py alert-owner --reason "$1" --detail "$2" >> logs/watchdog.log 2>&1 8>&- || true
++}
++
++clear_alert() {
++  "$PY" tg_bot.py alert-owner --reason "$1" --clear >/dev/null 2>&1 8>&- || true
+ }
+ 
+ work_hours() {
+@@ -32,9 +39,13 @@ heartbeat_age() {
+   echo $(( $(date +%s) - hb ))
+ }
+ 
++collector_ok() {
++  ./tg_bot_run.sh status 2>/dev/null 8>&- | grep -q '^OK'
++}
++
+ start_poll_loop() {
+-  nohup setsid ./tg_poll_loop.sh >/dev/null 2>&1 < /dev/null &
+-  sleep 2
++  nohup setsid ./tg_poll_loop.sh >/dev/null 2>&1 < /dev/null 8>&- &
++  sleep 2 8>&-
+ }
+ 
+ stop_poll_loop() {
+@@ -45,18 +56,35 @@ stop_poll_loop() {
+   kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+   for i in 1 2 3 4 5 6 7 8 9 10; do
+     flock -n state/tg_poll_loop.lock true 2>/dev/null && return 0
+-    sleep 1
++    sleep 1 8>&-
+   done
+   kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+-  sleep 1
++  sleep 1 8>&-
+ }
+ 
++col_fail=0
+ while true; do
+-  ./tg_pull_code.sh >> logs/pull_code.log 2>&1 || true
+-  if ! ./tg_bot_run.sh status 2>/dev/null | grep -q '^OK'; then
+-    echo "$(date '+%F %T') restart collector" >> logs/watchdog.log
+-    ./tg_bot_run.sh start >> logs/watchdog.log 2>&1
+-    alert_owner "collector-down" "Сборщик чатов был мёртв, сторож его поднял. Проверь health."
++  if collector_ok; then
++    col_fail=0
++    clear_alert collector-down
++  elif flock -n state/tg_supervisor.lock true 2>/dev/null; then
++    # супервизора нет: запускаем и через 30 секунд проверяем, помогло ли
++    echo "$(date '+%F %T') collector: supervisor not running, start" >> logs/watchdog.log
++    ./tg_bot_run.sh start >> logs/watchdog.log 2>&1 8>&-
++    sleep 30 8>&-
++    if collector_ok; then
++      alert_owner "collector-down" "Сборщик чатов был остановлен, сторож запустил его заново, сейчас он работает."
++    else
++      alert_owner "collector-down" "Сборщик чатов не работает, перезапуск не помог. $(./tg_bot_run.sh status 2>&1 8>&- | head -n 2 | tr '\n' ' ' | cut -c1-300)"
++    fi
++  else
++    # супервизор жив, а сборщик не опрашивает Telegram: перезапуск не поможет, нужна причина (409, 401, сеть).
++    # Тревога со второй проверки подряд, чтобы не будить Вику из-за паузы между перезапусками.
++    col_fail=$((col_fail + 1))
++    echo "$(date '+%F %T') collector: supervisor alive, health FAIL x${col_fail}" >> logs/watchdog.log
++    if [ "$col_fail" -ge 2 ]; then
++      alert_owner "collector-down" "Сборщик чатов запущен, но не читает Telegram больше 5 минут. $(./tg_bot_run.sh status 2>&1 8>&- | head -n 2 | tr '\n' ' ' | cut -c1-300) Лог: logs/tg_bot_collector.log"
++    fi
+   fi
+   if flock -n state/tg_poll_loop.lock true 2>/dev/null; then
+     echo "$(date '+%F %T') restart poll loop (not running)" >> logs/watchdog.log
+@@ -75,5 +103,5 @@ while true; do
+       fi
+     fi
+   fi
+-  sleep 300
++  sleep 300 8>&-
+ done
+diff --git a/shared-tools/yandex_calendar.py b/shared-tools/yandex_calendar.py
+index 4f9bee9..864e258 100755
+--- a/shared-tools/yandex_calendar.py
++++ b/shared-tools/yandex_calendar.py
+@@ -33,8 +33,60 @@ def pwd():
+     return p
+ 
+ 
++# Outlook и Exchange пишут в приглашениях TZID в формате Windows. ZoneInfo таких имен не знает.
++WINDOWS_TZ = {
++    "russian standard time": "Europe/Moscow", "russia time zone 3": "Europe/Samara",
++    "kaliningrad standard time": "Europe/Kaliningrad", "ekaterinburg standard time": "Asia/Yekaterinburg",
++    "n. central asia standard time": "Asia/Novosibirsk", "north asia standard time": "Asia/Krasnoyarsk",
++    "north asia east standard time": "Asia/Irkutsk", "yakutsk standard time": "Asia/Yakutsk",
++    "vladivostok standard time": "Asia/Vladivostok", "belarus standard time": "Europe/Minsk",
++    "fle standard time": "Europe/Kiev", "e. europe standard time": "Europe/Chisinau", "gtb standard time": "Europe/Bucharest",
++    "w. europe standard time": "Europe/Berlin", "central europe standard time": "Europe/Budapest",
++    "central european standard time": "Europe/Warsaw", "romance standard time": "Europe/Paris",
++    "gmt standard time": "Europe/London", "greenwich standard time": "Atlantic/Reykjavik",
++    "utc": "UTC", "coordinated universal time": "UTC", "turkey standard time": "Europe/Istanbul",
++    "israel standard time": "Asia/Jerusalem", "arabian standard time": "Asia/Dubai",
++    "georgian standard time": "Asia/Tbilisi", "caucasus standard time": "Asia/Yerevan",
++    "azerbaijan standard time": "Asia/Baku", "central asia standard time": "Asia/Almaty",
++    "west asia standard time": "Asia/Tashkent", "india standard time": "Asia/Kolkata",
++    "se asia standard time": "Asia/Bangkok", "china standard time": "Asia/Shanghai",
++    "singapore standard time": "Asia/Singapore", "tokyo standard time": "Asia/Tokyo",
++    "eastern standard time": "America/New_York", "central standard time": "America/Chicago",
++    "mountain standard time": "America/Denver", "pacific standard time": "America/Los_Angeles",
++}
++_TZ_CACHE = {}
++UNKNOWN_TZ = set()
++
++
++def _resolve_tz(name):
++    n = (name or "").strip().strip('"').strip()
++    cands = [n, WINDOWS_TZ.get(n.lower())]
++    m = re.search(r"([A-Za-z]+/[A-Za-z_+\-]+(?:/[A-Za-z_+\-]+)?)$", n)   # /vendor.org/Europe/Moscow
++    if m:
++        cands.append(m.group(1))
++    for cnd in cands:
++        if not cnd:
++            continue
++        try:
++            return ZoneInfo(cnd)
++        except Exception:
++            pass
++    m = re.search(r"(?:UTC|GMT)\s*([+-])(\d{1,2})(?::?(\d{2}))?", n)   # "(UTC+03:00) Moscow, St. Petersburg"
++    if m:
++        sign = 1 if m.group(1) == "+" else -1
++        return timezone(sign * timedelta(hours=int(m.group(2)), minutes=int(m.group(3) or 0)))
++    if n not in UNKNOWN_TZ:
++        UNKNOWN_TZ.add(n)
++        print(f"WARNING: unknown TZID {n[:60]!r}, using {DEFAULT_TZ}", file=sys.stderr)
++    return ZoneInfo(DEFAULT_TZ)
++
++
+ def tzinfo(name=None):
+-    return ZoneInfo(name or DEFAULT_TZ)
++    """Часовой пояс по TZID. Неизвестное имя больше не роняет весь list: Windows-имена переводятся, остальное - Москва."""
++    key = name or DEFAULT_TZ
++    if key not in _TZ_CACHE:
++        _TZ_CACHE[key] = _resolve_tz(key)
++    return _TZ_CACHE[key]
+ 
+ 
+ def local(tag):
+@@ -353,6 +405,45 @@ def normalize_attendees(emails):
+     return out
+ 
+ 
++def _split_prop(line):
++    """NAME;P1=V1;P2="a:b;c":value -> (NAME, {P1: V1, P2: '"a:b;c"'}, value).
++    Значение параметра в кавычках может содержать : и ; (Outlook: TZID="(UTC+03:00) Moscow, St. Petersburg")."""
++    i, inq = 0, False
++    while i < len(line):
++        ch = line[i]
++        if ch == '"':
++            inq = not inq
++        elif ch == ":" and not inq:
++            break
++        i += 1
++    left, right = line[:i], line[i + 1:]
++    parts, cur, inq = [], "", False
++    for ch in left:
++        if ch == '"':
++            inq = not inq
++        if ch == ";" and not inq:
++            parts.append(cur); cur = ""
++        else:
++            cur += ch
++    parts.append(cur)
++    params = {}
++    for item in parts[1:]:
++        if "=" in item:
++            k, _, v = item.partition("=")
++            params[k.upper()] = v
++    return parts[0].upper(), params, right
++
++
++def parse_duration(s):
++    """ISO 8601 DURATION из ICS (P1D, PT1H30M, P2W) -> timedelta или None."""
++    m = re.fullmatch(r"([+-])?P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?", (s or "").strip())
++    if not m:
++        return None
++    w, d, h, mi, se = (int(x or 0) for x in m.groups()[1:])
++    td = timedelta(weeks=w, days=d, hours=h, minutes=mi, seconds=se)
++    return -td if m.group(1) == "-" else td
++
++
+ def parse_vevents(ics):
+     text_ics = unfold_ics(ics)
+     events = []
+@@ -363,23 +454,35 @@ def parse_vevents(ics):
+         params = {}
+         attendees = []
+         organizer = None
++        exdates, rdates = [], []
++        depth = 0   # вложенные блоки (VALARM): их DESCRIPTION и прочее не должны затирать поля события
+         for line in body.split("\n"):
+             if not line or ":" not in line:
+                 continue
+-            left, _, right = line.partition(":")
+-            name, *prest = left.split(";")
+-            name = name.upper()
+-            p = {}
+-            for item in prest:
+-                if "=" in item:
+-                    k, _, v = item.partition("=")
+-                    p[k.upper()] = v
++            name, p, right = _split_prop(line)
++            if name == "BEGIN":
++                depth += 1
++                continue
++            if name == "END":
++                depth = max(0, depth - 1)
++                continue
++            if depth:
++                continue
+             if name == "ATTENDEE":
+                 attendees.append(_person(right, p))
+                 continue
+             if name == "ORGANIZER":
+                 organizer = _person(right, p)
+                 continue
++            if name in ("EXDATE", "RDATE"):   # могут повторяться, в строке несколько дат через запятую
++                for v in right.split(","):
++                    v = v.strip()
++                    if v and "/" not in v:   # RDATE;VALUE=PERIOD не поддерживаем
++                        try:
++                            (exdates if name == "EXDATE" else rdates).append(parse_ics_dt(v, p))
++                        except ValueError:
++                            pass
++                continue
+             props[name] = right
+             params[name] = p
+         ev = {
+@@ -391,17 +494,250 @@ def parse_vevents(ics):
+             "end": None,
+             "organizer": organizer,
+             "attendees": attendees,
++            "status": props.get("STATUS", "").strip().upper(),
++            "rrule": props.get("RRULE", "").strip(),
++            "exdates": exdates,
++            "rdates": rdates,
++            "recurrence_id": None,
+         }
+-        if "DTSTART" in props:
+-            ev["start"] = parse_ics_dt(props["DTSTART"], params.get("DTSTART") or {})
+-        if "DTEND" in props:
+-            ev["end"] = parse_ics_dt(props["DTEND"], params.get("DTEND") or {})
+-        elif ev["start"] is not None and "DURATION" in props:
+-            ev["end"] = ev["start"]  # duration rarely needed; list still shows start
++        try:   # одно битое событие не должно ронять весь список
++            if "DTSTART" in props:
++                ev["start"] = parse_ics_dt(props["DTSTART"], params.get("DTSTART") or {})
++            if "RECURRENCE-ID" in props:
++                ev["recurrence_id"] = parse_ics_dt(props["RECURRENCE-ID"], params.get("RECURRENCE-ID") or {})
++            if "DTEND" in props:
++                ev["end"] = parse_ics_dt(props["DTEND"], params.get("DTEND") or {})
++            elif ev["start"] is not None:
++                dur = parse_duration(props.get("DURATION"))
++                if dur is not None:
++                    ev["end"] = ev["start"] + dur
++                elif not isinstance(ev["start"], datetime):
++                    ev["end"] = ev["start"] + timedelta(days=1)   # событие на день без DTEND длится один день
++        except (ValueError, OverflowError) as e:
++            print(f"WARNING: skipped event {ev['uid'][:40]!r} {ev['summary'][:40]!r}: bad date ({e})", file=sys.stderr)
++            continue
+         events.append(ev)
+     return events
+ 
+ 
++# ---------------- повторяющиеся события (RRULE) ----------------
++WEEKDAYS = {"MO": 0, "TU": 1, "WE": 2, "TH": 3, "FR": 4, "SA": 5, "SU": 6}
++RRULE_MAX_STEPS = 50000
++
++
++def parse_rrule(s):
++    r = {}
++    for part in (s or "").split(";"):
++        if "=" in part:
++            k, _, v = part.partition("=")
++            r[k.strip().upper()] = v.strip().upper()
++    return r
++
++
++def _ints(v):
++    out = []
++    for x in (v or "").split(","):
++        x = x.strip()
++        if re.fullmatch(r"[+-]?\d{1,3}", x):
++            out.append(int(x))
++    return out
++
++
++def _bydays(v):
++    out = []
++    for x in (v or "").split(","):
++        m = re.fullmatch(r"([+-]?\d{1,2})?(MO|TU|WE|TH|FR|SA|SU)", x.strip())
++        if m:
++            out.append((int(m.group(1)) if m.group(1) else None, WEEKDAYS[m.group(2)]))
++    return out
++
++
++def _month_len(y, m):
++    nxt = date(y + (m == 12), m % 12 + 1, 1)
++    return (nxt - timedelta(days=1)).day
++
++
++def _weekdays_in(first, last, wd, n):
++    """Дни недели wd между датами first..last. n=None - все, n>0 - n-й, n<0 - n-й с конца."""
++    d = first + timedelta(days=(wd - first.weekday()) % 7)
++    days = []
++    while d <= last:
++        days.append(d)
++        d += timedelta(days=7)
++    if n is None:
++        return days
++    i = n - 1 if n > 0 else n
++    return [days[i]] if -len(days) <= i < len(days) else []
++
++
++def _month_candidates(y, m, rule, d0):
++    n_days = _month_len(y, m)
++    first, last = date(y, m, 1), date(y, m, n_days)
++    bymd, byday = _ints(rule.get("BYMONTHDAY")), _bydays(rule.get("BYDAY"))
++    if bymd:
++        days = sorted({date(y, m, md if md > 0 else n_days + md + 1) for md in bymd if 1 <= (md if md > 0 else n_days + md + 1) <= n_days})
++        if byday:
++            wds = {wd for _, wd in byday}
++            days = [d for d in days if d.weekday() in wds]
++        return days
++    if byday:
++        return sorted({d for n, wd in byday for d in _weekdays_in(first, last, wd, n)})
++    return [date(y, m, d0.day)] if d0.day <= n_days else []   # 31 число в коротком месяце пропускается (RFC 5545)
++
++
++def rrule_dates(d0, rule, cap):
++    """Даты повторений по RRULE, по возрастанию, от d0 (дата DTSTART) до cap включительно. COUNT считается здесь.
++    Поддержано: FREQ DAILY, WEEKLY, MONTHLY, YEARLY, INTERVAL, COUNT, BYDAY (с номером для MONTHLY и YEARLY),
++    BYMONTHDAY, BYMONTH, BYSETPOS, WKST. UNTIL проверяет вызывающий. Другое правило - ValueError."""
++    freq = rule.get("FREQ")
++    unsupported = {"BYHOUR", "BYMINUTE", "BYSECOND", "BYWEEKNO", "BYYEARDAY"} & set(rule)
++    if freq not in ("DAILY", "WEEKLY", "MONTHLY", "YEARLY") or unsupported:
++        raise ValueError(f"RRULE not supported: FREQ={freq} {' '.join(sorted(unsupported))}".strip())
++    interval = max(1, int(rule.get("INTERVAL") or 1))
++    count = int(rule["COUNT"]) if (rule.get("COUNT") or "").isdigit() else None
++    bymonth = set(_ints(rule.get("BYMONTH")))
++    setpos = _ints(rule.get("BYSETPOS"))
++    wkst = WEEKDAYS.get(rule.get("WKST") or "MO", 0)
++    byday = _bydays(rule.get("BYDAY"))
++    yielded = 0
++    yield d0   # DTSTART всегда первое повторение и входит в COUNT
++    yielded += 1
++    if count is not None and yielded >= count:
++        return
++    week0 = d0 - timedelta(days=(d0.weekday() - wkst) % 7)
++    for k in range(RRULE_MAX_STEPS):
++        if freq == "DAILY":
++            day = d0 + timedelta(days=k * interval)
++            if day > cap:
++                return
++            cands = [day]
++            if byday and day.weekday() not in {wd for _, wd in byday}:
++                cands = []
++            bymd = _ints(rule.get("BYMONTHDAY"))
++            if bymd and cands:
++                n_days = _month_len(day.year, day.month)
++                if not any(day.day == (md if md > 0 else n_days + md + 1) for md in bymd):
++                    cands = []
++        elif freq == "WEEKLY":
++            ws = week0 + timedelta(days=7 * interval * k)
++            if ws > cap:
++                return
++            wds = [wd for _, wd in byday] or [d0.weekday()]
++            cands = sorted({ws + timedelta(days=(wd - wkst) % 7) for wd in wds})
++        elif freq == "MONTHLY":
++            t = d0.year * 12 + d0.month - 1 + k * interval
++            y, m = t // 12, t % 12 + 1
++            if date(y, m, 1) > cap:
++                return
++            cands = _month_candidates(y, m, rule, d0)
++        else:   # YEARLY
++            y = d0.year + k * interval
++            if date(y, 1, 1) > cap:
++                return
++            months = sorted(bymonth) or [d0.month]
++            if not rule.get("BYMONTH") and byday and not rule.get("BYMONTHDAY"):
++                cands = sorted({d for n, wd in byday for d in _weekdays_in(date(y, 1, 1), date(y, 12, 31), wd, n)})   # 20MO = 20-й понедельник года
++            else:
++                cands = sorted({d for mm in months for d in _month_candidates(y, mm, rule, d0)})
++        if bymonth:
++            cands = [d for d in cands if d.month in bymonth]
++        if setpos:
++            cands = sorted({cands[i - 1 if i > 0 else i] for i in setpos if -len(cands) <= (i - 1 if i > 0 else i) < len(cands)})
++        for d in cands:
++            if d <= d0:
++                continue
++            if d > cap:
++                return
++            yield d
++            yielded += 1
++            if count is not None and yielded >= count:
++                return
++
++
++def _instant(v, tz):
++    """Для сравнения повторений с EXDATE и RECURRENCE-ID: время в UTC или дата."""
++    if isinstance(v, datetime):
++        return (v if v.tzinfo else v.replace(tzinfo=tz)).astimezone(timezone.utc)
++    return v
++
++
++def _parse_until(v, start):
++    if not v:
++        return None
++    if len(v) == 8:
++        return datetime.strptime(v, "%Y%m%d").date()
++    if v.endswith("Z"):
++        return datetime.strptime(v[:15], "%Y%m%dT%H%M%S").replace(tzinfo=timezone.utc)
++    tz = start.tzinfo if isinstance(start, datetime) else tzinfo()
++    return datetime.strptime(v[:15], "%Y%m%dT%H%M%S").replace(tzinfo=tz)
++
++
++def expand_event(ev, qs, qe):
++    """Повторения события, которые пересекают окно [qs, qe). Событие без RRULE возвращается как есть.
++    Правило, которое не разобрано, - само событие с пометкой recurrence_unsupported, а не тишина."""
++    start = ev.get("start")
++    if not ev.get("rrule") or start is None:
++        return [ev]
++    rule = parse_rrule(ev["rrule"])
++    end = ev.get("end")
++    dur = (end - start) if end is not None else timedelta(0)
++    timed = isinstance(start, datetime)
++    tz = start.tzinfo if timed else tzinfo()
++    cap = (qe.astimezone(tz).date() if isinstance(qe, datetime) else qe) + timedelta(days=1)
++    until = _parse_until(rule.get("UNTIL"), start)
++    excluded = {_instant(x, tz) for x in ev.get("exdates") or []}
++    excluded_days = {x for x in excluded if not isinstance(x, datetime)}
++    out, seen = [], set()
++    def add(s):
++        key = _instant(s, tz)
++        if key in seen or key in excluded or (isinstance(s, datetime) and s.date() in excluded_days):
++            return
++        seen.add(key)
++        inst = dict(ev)
++        inst.update(start=s, end=s + dur, recurring=True, rrule="", exdates=[], rdates=[])
++        if _overlaps(inst, qs, qe):
++            out.append(inst)
++    try:
++        for d in rrule_dates(start.date() if timed else start, rule, cap):
++            s = datetime.combine(d, start.timetz()) if timed else d
++            if until is not None:
++                u = until if isinstance(until, datetime) == timed else (
++                    datetime.combine(until, time.max, tzinfo=tz) if timed else until.astimezone(tz).date())
++                if s > u:
++                    break
++            add(s)
++    except ValueError as e:
++        print(f"WARNING: {ev.get('summary', '')[:40]!r}: {e}, показано исходное событие", file=sys.stderr)
++        return [dict(ev, recurring=True, recurrence_unsupported=True)]
++    for r in ev.get("rdates") or []:
++        add(r if timed == isinstance(r, datetime) else (datetime.combine(r, start.timetz()) if timed else r.date()))
++    return out
++
++
++def expand_events(events, qs, qe):
++    """Разворачивает повторяющиеся события в окне и подставляет перенесенные или отмененные повторения (RECURRENCE-ID)."""
++    overrides = {}
++    for ev in events:
++        if ev.get("recurrence_id") is not None:
++            overrides.setdefault((ev.get("href"), ev.get("uid")), []).append(ev)
++    out = []
++    for ev in events:
++        if ev.get("recurrence_id") is not None:
++            continue
++        key = (ev.get("href"), ev.get("uid"))
++        if ev.get("rrule"):
++            tz = ev["start"].tzinfo if isinstance(ev.get("start"), datetime) else tzinfo()
++            moved = {_instant(o["recurrence_id"], tz) for o in overrides.get(key, [])}
++            out += [i for i in expand_event(ev, qs, qe) if i.get("recurrence_unsupported") or _instant(i["start"], tz) not in moved]
++        else:
++            out.append(ev)
++    for group in overrides.values():
++        for o in group:
++            if o.get("status") != "CANCELLED":
++                out.append(dict(o, recurring=True))
++    return out
++
++
+ def fmt_dt(v, as_tz=DEFAULT_TZ):
+     if v is None:
+         return None
+@@ -481,6 +817,9 @@ def report_events(cal_href, start, end):
+             ev["href"] = href
+             ev["etag"] = etag
+             out.append(ev)
++    # Сервер отдает повторяющуюся серию целиком: DTSTART первой встречи, RRULE и переносы отдельными VEVENT.
++    # Раньше фильтр ниже смотрел только на первую встречу серии и выбрасывал всю серию.
++    out = expand_events(out, start, end)
+     def sort_key(e):
+         s = e.get("start")
+         if s is None:
+@@ -491,7 +830,7 @@ def report_events(cal_href, start, end):
+             return s.replace(tzinfo=tzinfo())
+         return s.astimezone(timezone.utc)
+     out.sort(key=sort_key)
+-    return [e for e in out if _overlaps(e, start, end)]
++    return [e for e in out if e.get("recurrence_unsupported") or _overlaps(e, start, end)]
+ 
+ 
+ def _as_aware(v, end=False):
+@@ -533,6 +872,8 @@ def event_json(ev):
+         "location": ev.get("location") or "",
+         "organizer": ev.get("organizer") or None,
+         "attendees": ev.get("attendees") or [],
++        "recurring": bool(ev.get("recurring")),
++        **({"recurrence_unsupported": True} if ev.get("recurrence_unsupported") else {}),
+     }
+ 
+ 
+@@ -616,6 +957,10 @@ def build_ics(uid, summary, start, end, description="", location="", tzname=DEFA
+ 
+ 
+ def cmd_create(a):
++    try:   # при записи пояс проверяем строго: опечатка в --tz не должна молча стать Москвой
++        ZoneInfo(a.tz)
++    except Exception:
++        sys.exit(f"ERROR: unknown --tz {a.tz!r}, use an IANA name like Europe/Moscow")
+     start = parse_user_dt(a.start, a.tz)
+     end = parse_user_dt(a.end, a.tz)
+     if isinstance(start, date) and not isinstance(start, datetime):
+@@ -761,5 +1106,6 @@ x.add_argument("--attendee", action="append", default=[], metavar="EMAIL",
+ x = sp.add_parser("delete"); x.set_defaults(f=cmd_delete)
+ x.add_argument("uid")
+ x.add_argument("--yes", action="store_true", help="required; delete is not undoable")
+-a = p.parse_args()
+-a.f(a)
++if __name__ == "__main__":   # модуль можно импортировать в тестах
++    a = p.parse_args()
++    a.f(a)
