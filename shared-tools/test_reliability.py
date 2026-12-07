@@ -126,6 +126,23 @@ def test_memory_backup_restores_after_delete():
         names = [p for p in os.listdir(folder) if p.startswith("memory-")]
         check("old backups are trimmed", len(names) <= 2)
 
+def test_memory_backup_order_does_not_rely_on_mtime():
+    # 08.12.2026 на боксе: на Linux время изменения файла идет шагами ядра, у двух сохранений подряд оно часто одно.
+    # Порядок брался по нему, а при равенстве по случайным цифрам в имени, и восстановление брало старую копию.
+    note = lambda i, text: {"id": i, "status": "open", "text": text, "scope": "all", "by": "t"}
+    first = T.memory_backup([note(1, "старое")], keep=2)
+    second = T.memory_backup([note(1, "старое"), note(2, "новое")], keep=2)
+    check("backup names follow the write order", first and second and os.path.basename(first[0]) < os.path.basename(second[0]))
+    for path in T.memory_backup_files():
+        os.utime(path, (1_700_000_000, 1_700_000_000))
+    if os.path.exists(T.MEMORY_PATH):
+        os.remove(T.MEMORY_PATH)
+    T.memory_restore()
+    check("restore takes the newest copy when file times are equal", [it["text"] for it in T.memory_load()] == ["старое", "новое"])
+    third = T.memory_backup([note(3, "третье")], keep=2)
+    names = {os.path.basename(p) for p in T.memory_backup_files()}
+    check("trimming keeps the newest copy", third and os.path.basename(third[0]) in names)
+
 def test_drive_without_token_leaves_local_memory():
     os.environ.pop("GDRIVE_ACCESS_TOKEN", None)
     T.memory_add("Клео", "локально, пока нет ключа Диска", "all")
@@ -358,6 +375,7 @@ if __name__ == "__main__":
         test_alert_without_chat_is_visible()
         test_memory_survives_and_stays_scoped()
         test_memory_backup_restores_after_delete()
+        test_memory_backup_order_does_not_rely_on_mtime()
         test_drive_without_token_leaves_local_memory()
         test_sheet_is_exactly_200_rows()
         test_unowned_ack_alias()

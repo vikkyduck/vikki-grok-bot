@@ -994,10 +994,13 @@ def memory_backup_dirs():
     return [os.path.join(STATE, "memory-backup"), os.path.join(DATA, "memory-backup")]
 
 def memory_backup(items, keep=30):
-    """Two local copies of the memory file. Not git: the repo is public."""
+    """Two local copies of the memory file. Not git: the repo is public.
+    The name carries the write time to the microsecond, so names sort in write order.
+    Restore and trimming go by name: on Linux a file's mtime only moves with the kernel
+    tick, and two saves in a row often share it."""
     if not items:
         return []
-    stamp = datetime.now(MSK).strftime("%Y%m%d-%H%M%S") + f"-{time.time_ns() % 1000:03d}"
+    stamp = datetime.now(MSK).strftime("%Y%m%d-%H%M%S-%f")
     payload = "".join(json.dumps(it, ensure_ascii=False) + "\n" for it in items)
     written = []
     for folder in memory_backup_dirs():
@@ -1024,6 +1027,8 @@ def memory_backup(items, keep=30):
     return written
 
 def memory_backup_files():
+    """Oldest first, by name (see memory_backup). Copies made before 08.12.2026 end in
+    three random digits; they keep their place by date and second."""
     found = []
     for folder in memory_backup_dirs():
         try:
@@ -1032,11 +1037,7 @@ def memory_backup_files():
             continue
         for name in names:
             if name.startswith("memory-") and name.endswith(".jsonl"):
-                path = os.path.join(folder, name)
-                try:
-                    found.append((os.path.getmtime(path), path))
-                except OSError:
-                    continue
+                found.append((name, os.path.join(folder, name)))
     found.sort()
     return [p for _, p in found]
 

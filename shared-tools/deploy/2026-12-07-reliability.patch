@@ -260,7 +260,7 @@ index 099be45..9594aa7 100755
  mkdir -p -m 700 /home/box/.secrets
  echo "ok"
 diff --git a/shared-tools/test_reliability.py b/shared-tools/test_reliability.py
-index 8b2b0c6..fabcaf3 100644
+index 8b2b0c6..52079ff 100644
 --- a/shared-tools/test_reliability.py
 +++ b/shared-tools/test_reliability.py
 @@ -1,6 +1,8 @@
@@ -289,7 +289,31 @@ index 8b2b0c6..fabcaf3 100644
  
  sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
  import tg_bot as T
-@@ -123,16 +133,244 @@ def test_drive_without_token_leaves_local_memory():
+@@ -116,6 +126,23 @@ def test_memory_backup_restores_after_delete():
+         names = [p for p in os.listdir(folder) if p.startswith("memory-")]
+         check("old backups are trimmed", len(names) <= 2)
+ 
++def test_memory_backup_order_does_not_rely_on_mtime():
++    # 08.12.2026 на боксе: на Linux время изменения файла идет шагами ядра, у двух сохранений подряд оно часто одно.
++    # Порядок брался по нему, а при равенстве по случайным цифрам в имени, и восстановление брало старую копию.
++    note = lambda i, text: {"id": i, "status": "open", "text": text, "scope": "all", "by": "t"}
++    first = T.memory_backup([note(1, "старое")], keep=2)
++    second = T.memory_backup([note(1, "старое"), note(2, "новое")], keep=2)
++    check("backup names follow the write order", first and second and os.path.basename(first[0]) < os.path.basename(second[0]))
++    for path in T.memory_backup_files():
++        os.utime(path, (1_700_000_000, 1_700_000_000))
++    if os.path.exists(T.MEMORY_PATH):
++        os.remove(T.MEMORY_PATH)
++    T.memory_restore()
++    check("restore takes the newest copy when file times are equal", [it["text"] for it in T.memory_load()] == ["старое", "новое"])
++    third = T.memory_backup([note(3, "третье")], keep=2)
++    names = {os.path.basename(p) for p in T.memory_backup_files()}
++    check("trimming keeps the newest copy", third and os.path.basename(third[0]) in names)
++
+ def test_drive_without_token_leaves_local_memory():
+     os.environ.pop("GDRIVE_ACCESS_TOKEN", None)
+     T.memory_add("Клео", "локально, пока нет ключа Диска", "all")
+@@ -123,16 +150,245 @@ def test_drive_without_token_leaves_local_memory():
      check("sheet is not touched without a token", ok is False and err == "no token")
      check("local note still exists", any(it["text"] == "локально, пока нет ключа Диска" for it in T.memory_load()))
  
@@ -527,6 +551,7 @@ index 8b2b0c6..fabcaf3 100644
 +        test_alert_without_chat_is_visible()
 +        test_memory_survives_and_stays_scoped()
 +        test_memory_backup_restores_after_delete()
++        test_memory_backup_order_does_not_rely_on_mtime()
 +        test_drive_without_token_leaves_local_memory()
 +        test_sheet_is_exactly_200_rows()
 +        test_unowned_ack_alias()
@@ -544,7 +569,7 @@ index 8b2b0c6..fabcaf3 100644
          print(fails, "failed")
          sys.exit(1)
 diff --git a/shared-tools/tg_bot.py b/shared-tools/tg_bot.py
-index 1483635..3de5f4e 100755
+index 1483635..31d22fb 100755
 --- a/shared-tools/tg_bot.py
 +++ b/shared-tools/tg_bot.py
 @@ -1,7 +1,7 @@
@@ -921,7 +946,45 @@ index 1483635..3de5f4e 100755
  def memory_load():
      items = []
      try:
-@@ -1123,6 +1287,11 @@ OUTBOX = os.path.join(STATE, "tg_outbox"); SENT_LOG = os.path.join(LOGS, "tg_sen
+@@ -830,10 +994,13 @@ def memory_backup_dirs():
+     return [os.path.join(STATE, "memory-backup"), os.path.join(DATA, "memory-backup")]
+ 
+ def memory_backup(items, keep=30):
+-    """Two local copies of the memory file. Not git: the repo is public."""
++    """Two local copies of the memory file. Not git: the repo is public.
++    The name carries the write time to the microsecond, so names sort in write order.
++    Restore and trimming go by name: on Linux a file's mtime only moves with the kernel
++    tick, and two saves in a row often share it."""
+     if not items:
+         return []
+-    stamp = datetime.now(MSK).strftime("%Y%m%d-%H%M%S") + f"-{time.time_ns() % 1000:03d}"
++    stamp = datetime.now(MSK).strftime("%Y%m%d-%H%M%S-%f")
+     payload = "".join(json.dumps(it, ensure_ascii=False) + "\n" for it in items)
+     written = []
+     for folder in memory_backup_dirs():
+@@ -860,6 +1027,8 @@ def memory_backup(items, keep=30):
+     return written
+ 
+ def memory_backup_files():
++    """Oldest first, by name (see memory_backup). Copies made before 08.12.2026 end in
++    three random digits; they keep their place by date and second."""
+     found = []
+     for folder in memory_backup_dirs():
+         try:
+@@ -868,11 +1037,7 @@ def memory_backup_files():
+             continue
+         for name in names:
+             if name.startswith("memory-") and name.endswith(".jsonl"):
+-                path = os.path.join(folder, name)
+-                try:
+-                    found.append((os.path.getmtime(path), path))
+-                except OSError:
+-                    continue
++                found.append((name, os.path.join(folder, name)))
+     found.sort()
+     return [p for _, p in found]
+ 
+@@ -1123,6 +1288,11 @@ OUTBOX = os.path.join(STATE, "tg_outbox"); SENT_LOG = os.path.join(LOGS, "tg_sen
  def _sha(t): 
      import hashlib; return hashlib.sha256(t.encode("utf-8")).hexdigest()
  def _biz_id(c):
@@ -933,7 +996,7 @@ index 1483635..3de5f4e 100755
      r = c.execute("SELECT business_connection_id b, MAX(ts) t FROM messages WHERE business_connection_id IS NOT NULL").fetchone()
      return r["b"] if r and r["b"] else None
  def _resolve_send_chat(c, spec):
-@@ -1250,6 +1419,10 @@ def cmd_send_approved(a):
+@@ -1250,6 +1420,10 @@ def cmd_send_approved(a):
      print(f"SENT ({_who_line(mode)}) draft {d['draft_id']} to chat {d['chat_id']} message_id={d['message_id']} at {now}")
  
  def cmd_alert_owner(a):
@@ -944,7 +1007,7 @@ index 1483635..3de5f4e 100755
      sent, err = notify_owner(a.reason, a.detail)
      print(f"{'SENT' if sent else 'NOT_SENT'}: {err or 'ok'}")
  
-@@ -1270,7 +1443,8 @@ def main():
+@@ -1270,7 +1444,8 @@ def main():
      sp.add_parser("bizconn")
      x = sp.add_parser("send-draft"); x.add_argument("--chat", required=True); x.add_argument("--text-file", required=True); x.add_argument("--by", required=True)
      x = sp.add_parser("send-approved", help="ТОЛЬКО КЛЕО после явного да Вики"); x.add_argument("--draft", required=True); x.add_argument("--approval", required=True); x.add_argument("--dry-run", action="store_true")
