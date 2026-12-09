@@ -1,0 +1,277 @@
+diff --git a/shared-tools/README.md b/shared-tools/README.md
+index 45d867f..1e06746 100644
+--- a/shared-tools/README.md
++++ b/shared-tools/README.md
+@@ -51,6 +51,10 @@ Telegram, чтение через бота @eva_reader_bot (tg_bot.py: чтен
+   Rushes: публичные share-ссылки из state/rushes_links.json, без логина и без rushes.env. Курсор state/cursors/rushes.json (id комментариев).
+   Добавить видео: одна строка в массив rushes_links.json, например {"title": "Название ролика", "url": "https://rushes.su/s/ТОКЕН"}.
+   Первая проверка новой ссылки только запоминает уже существующие комментарии и не будит. Ручной прогон: ./pyenv/bin/python tg_rushes_poll.py once [--dry-run] [--force].
++  Почта по IMAP выключена 09.12.2026: с 08.12 прокси Grok обрывает IMAP. tg_mail_poll.py пишет в лог "mail: OFF" и выходит, health_check.sh показывает "mail: OFF".
++  Письма приходят пересылкой из Яндекса на адрес ботов в Grok и сами запускают рутину Ники. Включить IMAP снова: файл state/mail_watch.on.
++  Тревога: шаг цикла упал 3 цикла подряд - tg_loop_guard.py пишет Вике через бота (alert-owner, причина loop-<шаг>), шаг прошел - тревога снята.
++  Счетчики и место в логе: state/loop_guard.json. Ручная проверка без записи: ./pyenv/bin/python tg_loop_guard.py --ran "voice poll mail rushes" --dry-run.
+ 
+ КАМ-встречи (сквозной трек Ники, 02.12.2026, без ИИ):
+   kam_meetings.py once [--date YYYY-MM-DD] [--dry-run] [--force] [--mark-sent]   встречи Вики на завтра (пт -> пн) из Яндекс Календаря через yandex_calendar.py (пароль из env, не печатается)
+diff --git a/shared-tools/health_check.sh b/shared-tools/health_check.sh
+index 2d9de17..e02c2ef 100755
+--- a/shared-tools/health_check.sh
++++ b/shared-tools/health_check.sh
+@@ -17,7 +17,13 @@ check() {  # name lines command... : prints the command's last line (or first N
+ }
+ 
+ if [ -x ./pyenv/bin/python ]; then echo "pyenv: OK"; else echo "pyenv: FAIL нет ./pyenv, запусти ./setup.sh"; rc=1; fi
+-check mail last "$PY" yandex_mail.py health
++if [ -e state/mail_watch.on ]; then
++  check mail last "$PY" yandex_mail.py health
++else
++  # 09.12.2026: прокси Grok обрывает IMAP, проверка почты в цикле выключена (см. tg_mail_poll.py), письма приходят пересылкой.
++  # Сбоем бокса это не считается. Вернуть проверку: создать файл state/mail_watch.on
++  echo "mail: OFF (почта по IMAP выключена 09.12, письма приходят пересылкой на адрес ботов)"
++fi
+ check calendar last "$PY" yandex_calendar.py health
+ check telegram 6 "$PY" tg_bot.py health
+ check voice last "$PY" -c "import faster_whisper; print('OK faster-whisper')"
+diff --git a/shared-tools/test_reliability.py b/shared-tools/test_reliability.py
+index 52079ff..c8bdf6a 100644
+--- a/shared-tools/test_reliability.py
++++ b/shared-tools/test_reliability.py
+@@ -365,6 +365,64 @@ def test_calendar_recurring_meetings():
+     check("a reminder inside the event does not replace its fields", lastfri["description"] == "" and lastfri["summary"] == "Итоги месяца")
+     check("Outlook time zone names are understood", outlook["start"].utcoffset() == timedelta(hours=3) and outlook["start"].hour == 12)
+ 
++def test_mail_poll_is_off_without_flag():
++    import tg_mail_poll as M
++    calls = []
++    saved = M.fetch
++    M.fetch = lambda: (calls.append(1), ([], "ok"))[1]   # в сеть тест не ходит
++    flag = os.path.join(T.STATE, M.MAIL_ON_FLAG)
++    a = SimpleNamespace(force=True, dry_run=True, no_commit=True, test=False)
++    try:
++        with contextlib.redirect_stdout(io.StringIO()) as out_off:
++            rc_off = M.once(a)
++        os.makedirs(T.STATE, exist_ok=True)
++        open(flag, "w").close()
++        with contextlib.redirect_stdout(io.StringIO()):
++            rc_on = M.once(a)
++    finally:
++        M.fetch = saved
++        if os.path.exists(flag):
++            os.remove(flag)
++    tail = open(P.POLL_LOG, encoding="utf-8").read().splitlines()[-2:]
++    check("mail poll without state/mail_watch.on: IMAP is not touched, 'mail: OFF' in the log",
++          rc_off == 0 and out_off.getvalue().startswith("OFF") and any(line.endswith("mail: OFF") for line in tail))
++    check("mail poll with state/mail_watch.on: IMAP is checked again", rc_on == 0 and calls == [1])
++
++def test_loop_guard_alerts_after_three_failed_cycles():
++    import tg_loop_guard as G
++    os.makedirs(T.LOGS, exist_ok=True)
++    def append(lines):
++        with open(P.POLL_LOG, "a", encoding="utf-8") as f:
++            for line in lines:
++                f.write(line + "\n")
++    def cycle(lines, ran=("voice", "poll", "mail", "rushes")):
++        append(lines)
++        return G.run(list(ran))
++    opened = lambda: T._read_json(T.OWNER_ALERT, {}).get("open", {})
++    steps = lambda: G.load()["steps"]
++    append(["2026-12-01 10:00:01 rushes rc=2"] * 5)
++    cycle([])
++    check("loop guard: the first run does not count old failures", steps() == {})
++    bad = "2026-12-04 12:00:01 rushes rc=2"
++    cycle([bad]); cycle([bad, bad])
++    check("loop guard: two failed cycles do not alert yet", steps()["rushes"]["count"] == 2 and "loop-rushes" not in opened())
++    ev = cycle([bad])
++    check("loop guard: the third failed cycle in a row alerts", "loop-rushes" in opened() and any(e.startswith("ALERT loop-rushes x3") for e in ev))
++    check("loop guard: the alert carries no log lines", "rc=" not in opened()["loop-rushes"]["detail"] and "tg_rushes_poll.py" in opened()["loop-rushes"]["detail"])
++    ev = cycle(["2026-12-04 13:00:00 cycle: NONE"])
++    check("loop guard: a good cycle clears the alert and the counter", "loop-rushes" not in opened() and "rushes" not in steps() and "cleared loop-rushes" in ev)
++    eve = "2026-12-04 20:00:02 kam_meetings rc=2"
++    cycle([eve], ("voice", "kam_meetings")); cycle([eve], ("voice", "kam_meetings"))
++    cycle([], ("voice", "poll", "mail", "rushes"))   # утро: встреч в этом цикле нет, их счетчик не трогаем
++    ev = cycle([eve], ("voice", "kam_meetings"))
++    check("loop guard: a step outside its hours keeps its counter", any(e.startswith("ALERT loop-kam_meetings x3") for e in ev))
++    for _ in range(4):
++        cycle(["2026-12-04 21:00:00 voice rc=3", "2026-12-04 21:00:05 poll rc=3"])
++    check("loop guard: codes the step reports itself are not counted", "voice" not in steps() and "poll" not in steps())
++    open(P.POLL_LOG, "w").close()
++    cycle(["2026-12-04 22:00:00 mail rc=2"])
++    check("loop guard: a recreated log is read from the start", steps().get("mail", {}).get("count") == 1)
++
+ if __name__ == "__main__":
+     try:
+         test_offset_stops_on_store_error()
+@@ -387,6 +445,8 @@ if __name__ == "__main__":
+         test_alert_can_be_cleared()
+         test_voice_without_package_keeps_queue()
+         test_calendar_recurring_meetings()
++        test_mail_poll_is_off_without_flag()
++        test_loop_guard_alerts_after_three_failed_cycles()
+     finally:
+         shutil.rmtree(ROOT, ignore_errors=True)
+     if fails:
+diff --git a/shared-tools/tg_loop_guard.py b/shared-tools/tg_loop_guard.py
+new file mode 100644
+index 0000000..2c926ad
+--- /dev/null
++++ b/shared-tools/tg_loop_guard.py
+@@ -0,0 +1,124 @@
++#!/usr/bin/env python3
++"""tg_loop_guard.py - тревога Вике, если шаг цикла обхода (tg_poll_loop.sh) падает несколько циклов подряд. Без ИИ.
++Зачем (09.12.2026): сбой шага оставался строкой "<шаг> rc=N" в logs/poll_loop.log. Проверка почты падала с 08.12 больше суток,
++и никто об этом не знал.
++Вызывает tg_poll_loop.sh в конце каждого цикла: tg_loop_guard.py --ran "voice poll mail rushes" (шаги, которые были в этом цикле).
++Читает logs/poll_loop.log с места, где остановился в прошлый раз (state/loop_guard.json), и ищет строки "<шаг> rc=N" этого цикла.
++Шаг упал ALERT_AFTER циклов подряд - тревога через tg_bot.notify_owner (причина loop-<шаг>, одно сообщение на сбой).
++Шаг был в цикле и не упал - счетчик обнулен, тревога снята. Шаг, которого в цикле не было (вне своих часов), счетчик не трогает.
++Коды, о которых шаг пишет Вике сам, не считаются: tg_voice.py 3 (нет faster-whisper), tg_poll.py 3 (webhook не принял сигнал).
++В тревогу идут только имя шага, время, число циклов и код: строки лога не пересылаются, в них могут быть адреса и ответы сервисов.
++Первый запуск только запоминает конец лога: старые сбои не считаются.
++Использование: tg_loop_guard.py --ran "voice poll mail rushes" [--dry-run]"""
++import argparse, os, re, sys
++
++BASE = os.path.dirname(os.path.abspath(__file__))
++sys.path.insert(0, BASE)
++import tg_bot as T
++import tg_poll as P
++
++STATE_FILE = os.path.join(T.STATE, "loop_guard.json")
++ALERT_AFTER = 3          # 3 цикла подряд = 45 минут
++READ_MAX = 1 << 20       # за раз читаем не больше 1 МБ хвоста лога
++STEPS = {   # шаг в логе цикла: (скрипт, что делает, что не работает, пока шаг падает)
++    "voice": ("tg_voice.py", "расшифровка голосовых", "Голосовые не расшифровываются."),
++    "poll": ("tg_poll.py", "обход чатов", "Боты не узнают о новых сообщениях в чатах."),
++    "mail": ("tg_mail_poll.py", "проверка почты", "Новые письма не доходят до Ники."),
++    "rushes": ("tg_rushes_poll.py", "комментарии Rushes", "Новые комментарии Rushes не доходят до Ники."),
++    "kam_meetings": ("kam_meetings.py", "встречи КАМ на завтра", "Список встреч на завтра не ушел Нике."),
++}
++SELF_REPORTED = {("voice", 3), ("poll", 3)}
++FAIL_LINE = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d (\w+) rc=(\d+)\s*$")
++
++def load():
++    st = T._read_json(STATE_FILE, {})
++    if not isinstance(st, dict):
++        st = {}
++    if not isinstance(st.get("steps"), dict):
++        st["steps"] = {}
++    return st
++
++def read_new(offset):
++    """Целые строки лога после offset и новое смещение. offset None (первый запуск) - только запомнить конец лога."""
++    try:
++        size = os.path.getsize(P.POLL_LOG)
++    except OSError:
++        return [], 0
++    if not isinstance(offset, int) or offset < 0:
++        return [], size
++    start = offset if offset <= size else 0          # лог стал короче: его пересоздали, читаем с начала
++    start = max(start, size - READ_MAX)
++    with open(P.POLL_LOG, "rb") as f:
++        f.seek(start)
++        data = f.read(size - start)
++    cut = data.rfind(b"\n") + 1                      # недописанную строку оставляем до следующего раза
++    return data[:cut].decode("utf-8", "replace").splitlines(), start + cut
++
++def failed_steps(lines):
++    out = {}
++    for line in lines:
++        m = FAIL_LINE.match(line)
++        if not m or m.group(1) not in STEPS:
++            continue
++        name, rc = m.group(1), int(m.group(2))
++        if (name, rc) not in SELF_REPORTED:
++            out[name] = rc
++    return out
++
++def detail(name, rec):
++    script, what, effect = STEPS[name]
++    code = str(rec["rc"]) + (" (не уложился во время)" if rec["rc"] == 124 else "")
++    return (f"Шаг цикла обхода «{what}» ({script}) падает с {rec['since_msk']} МСК, циклов подряд: {rec['count']}, "
++            f"последний код {code}. {effect} Лог на боксе: logs/poll_loop.log.")
++
++def _count(rec):
++    try:
++        return int(rec.get("count") or 0)
++    except (TypeError, ValueError):
++        return 0
++
++def run(ran, dry_run=False):
++    st = load()
++    lines, offset = read_new(st.get("offset"))
++    failed = failed_steps(lines)
++    steps = st["steps"]
++    now = T.now_msk().strftime("%d.%m %H:%M")
++    events = []
++    for name in STEPS:
++        if name not in ran and name not in failed:
++            continue
++        rec = steps.get(name)
++        rec = rec if isinstance(rec, dict) else {}
++        if name in failed:
++            rec = {"count": _count(rec) + 1, "since_msk": rec.get("since_msk") or now,
++                   "rc": failed[name], "updated_msk": now, "sent": bool(rec.get("sent"))}
++            if rec["count"] >= ALERT_AFTER and not rec["sent"]:
++                if dry_run:
++                    events.append(f"would ALERT loop-{name} x{rec['count']} rc={rec['rc']}")
++                else:
++                    sent, err = T.notify_owner("loop-" + name, detail(name, rec))
++                    rec["sent"] = sent
++                    events.append(f"ALERT loop-{name} x{rec['count']} rc={rec['rc']} {'sent' if sent else 'not sent: ' + str(err)}")
++            steps[name] = rec
++        elif name in steps:
++            steps.pop(name, None)
++            if _count(rec) >= ALERT_AFTER:
++                if not dry_run:
++                    T.clear_owner_alert("loop-" + name)
++                events.append(f"cleared loop-{name}")
++    if not dry_run:
++        T._write_json_atomic(STATE_FILE, {"offset": offset, "steps": steps})
++        for e in events:
++            P.log("guard: " + e)
++    return events
++
++def main():
++    p = argparse.ArgumentParser(description=__doc__)
++    p.add_argument("--ran", required=True, help='шаги этого цикла через пробел, например "voice poll mail rushes"')
++    p.add_argument("--dry-run", action="store_true", help="ничего не писать и не слать, только показать")
++    a = p.parse_args()
++    events = run(a.ran.split(), a.dry_run)
++    print("; ".join(events) if events else "OK: шагов, упавших подряд, нет")
++
++if __name__ == "__main__":
++    main()
+diff --git a/shared-tools/tg_mail_poll.py b/shared-tools/tg_mail_poll.py
+index 6abc8bf..2afc09c 100644
+--- a/shared-tools/tg_mail_poll.py
++++ b/shared-tools/tg_mail_poll.py
+@@ -55,7 +55,14 @@ def fetch():
+         info = info2 if items is None else "ok (after retry)"
+     return items, info
+ 
++MAIL_ON_FLAG = "mail_watch.on"   # файл в state/: есть - проверка по IMAP работает, нет - выключена
++
+ def once(a):
++    # 09.12.2026: с 08.12 прокси Grok обрывает IMAP (SSLEOFError на порту 993), и проверка каждые 15 минут только падала.
++    # Письма теперь пересылает сама Яндекс Почта на адрес ботов в Grok, и письмо запускает рутину Ники. Поэтому IMAP выключен.
++    # Включить снова: создать файл state/mail_watch.on. Пересылку тогда убрать, иначе Ника узнает о письме дважды.
++    if not os.path.exists(os.path.join(T.STATE, MAIL_ON_FLAG)):
++        P.log("mail: OFF"); print("OFF: проверка почты по IMAP выключена, нет state/" + MAIL_ON_FLAG); return 0
+     reason = T.gate(SimpleNamespace(force=a.force, hours="9-20", weekends=False), (9, 20))
+     if reason:
+         P.log(f"mail skip: {reason}"); return 0
+diff --git a/shared-tools/tg_poll_loop.sh b/shared-tools/tg_poll_loop.sh
+index fe72db5..6ca76be 100755
+--- a/shared-tools/tg_poll_loop.sh
++++ b/shared-tools/tg_poll_loop.sh
+@@ -36,4 +36,11 @@ while true; do
+   if [ "$dow" -le 5 ] && [ "$hh" -ge 20 ] && [ "$hh" -lt 23 ]; then
+     timeout 120 "$PY" kam_meetings.py once >/dev/null 2>>logs/poll_loop.log || echo "$(date '+%F %T') kam_meetings rc=$?" >> logs/poll_loop.log
+   fi
++  # 09.12.2026: шаг падает 3 цикла подряд - тревога Вике через бота (tg_loop_guard.py, причина loop-<шаг>), шаг снова прошел - тревога снята.
++  # Раньше сбой оставался строкой "rc=" в этом логе: проверка почты падала больше суток, и никто не знал.
++  # В --ran шаги, которые были в этом цикле. Окна те же, что в двух if выше: поменяешь окно там - поправь и здесь.
++  ran=voice
++  if [ "$dow" -le 5 ] && [ "$hh" -ge 9 ] && [ "$hh" -lt 20 ]; then ran="$ran poll mail rushes"; fi
++  if [ "$dow" -le 5 ] && [ "$hh" -ge 20 ] && [ "$hh" -lt 23 ]; then ran="$ran kam_meetings"; fi
++  timeout 60 "$PY" tg_loop_guard.py --ran "$ran" >/dev/null 2>>logs/poll_loop.log || echo "$(date '+%F %T') guard rc=$?" >> logs/poll_loop.log
+ done
