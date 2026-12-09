@@ -11,6 +11,9 @@ mkdir -p logs state
 exec 9>state/tg_poll_loop.lock
 flock -n 9 || { echo "poll loop already running"; exit 0; }
 PY=./pyenv/bin/python; [ -x "$PY" ] || PY=python3
+# 09.12.2026: в строке 'шаг || echo "$(date ...) шаг rc=$?"' bash сначала выполняет $(date ...), и $? становится кодом date, то есть 0.
+# Поэтому при любом сбое в логе стояло "rc=0", и tg_loop_guard.py не видел коды 3 и 124. Обертка отдает дальше код упавшего шага.
+date() { local rc=$?; command date "$@"; return "$rc"; }
 echo "$(date '+%F %T') poll loop start pid $$" >> logs/poll_loop.log
 date +%s > state/poll_loop.heartbeat   # сразу при старте, чтобы сторож не принял только что поднятый цикл за зависший
 while true; do

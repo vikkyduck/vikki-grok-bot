@@ -36,6 +36,23 @@ def check(name, cond):
         fails += 1
         print("FAIL", name)
 
+def test_loop_logs_real_exit_code():
+    # 09.12.2026: строка цикла 'шаг || echo "$(date ...) шаг rc=$?"' писала rc=0 при любом сбое: $? успевал стать кодом date.
+    # Обертка date в tg_poll_loop.sh отдает код шага. Проверка в настоящем bash и тем же разбором строки, что у tg_loop_guard.py.
+    import subprocess, tg_loop_guard as G
+    src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "tg_poll_loop.sh"), encoding="utf-8").read()
+    wrap = [l for l in src.splitlines() if l.startswith("date() {")]
+    script = "\n".join(wrap[:1] + [
+        "s3() { return 3; }; s124() { return 124; }",
+        "s3 || echo \"$(date '+%F %T') voice rc=$?\"",
+        "s124 || echo \"$(date '+%F %T') mail rc=$?\"",
+        "TZ=Europe/Moscow date +%z"])
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=20).stdout.splitlines()
+    parsed = [G.FAIL_LINE.match(l) for l in out[:2]]
+    check("poll loop: a failed step is logged with its own code (rc=3, rc=124), not the code of date",
+          len(wrap) == 1 and all(parsed) and [(m.group(1), m.group(2)) for m in parsed] == [("voice", "3"), ("mail", "124")])
+    check("poll loop: date with TZ= still works through the wrapper", out[2:] == ["+0300"])
+
 def test_offset_stops_on_store_error():
     seen = []
     real = T.store_update
@@ -425,6 +442,7 @@ def test_loop_guard_alerts_after_three_failed_cycles():
 
 if __name__ == "__main__":
     try:
+        test_loop_logs_real_exit_code()
         test_offset_stops_on_store_error()
         test_offset_none_when_first_fails()
         test_all_owners_polled()
