@@ -55,7 +55,14 @@ def fetch():
         info = info2 if items is None else "ok (after retry)"
     return items, info
 
+MAIL_ON_FLAG = "mail_watch.on"   # файл в state/: есть - проверка по IMAP работает, нет - выключена
+
 def once(a):
+    # 09.12.2026: с 08.12 прокси Grok обрывает IMAP (SSLEOFError на порту 993), и проверка каждые 15 минут только падала.
+    # Письма теперь пересылает сама Яндекс Почта на адрес ботов в Grok, и письмо запускает рутину Ники. Поэтому IMAP выключен.
+    # Включить снова: создать файл state/mail_watch.on. Пересылку тогда убрать, иначе Ника узнает о письме дважды.
+    if not os.path.exists(os.path.join(T.STATE, MAIL_ON_FLAG)):
+        P.log("mail: OFF"); print("OFF: проверка почты по IMAP выключена, нет state/" + MAIL_ON_FLAG); return 0
     reason = T.gate(SimpleNamespace(force=a.force, hours="9-20", weekends=False), (9, 20))
     if reason:
         P.log(f"mail skip: {reason}"); return 0

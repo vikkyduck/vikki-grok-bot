@@ -36,4 +36,11 @@ while true; do
   if [ "$dow" -le 5 ] && [ "$hh" -ge 20 ] && [ "$hh" -lt 23 ]; then
     timeout 120 "$PY" kam_meetings.py once >/dev/null 2>>logs/poll_loop.log || echo "$(date '+%F %T') kam_meetings rc=$?" >> logs/poll_loop.log
   fi
+  # 09.12.2026: шаг падает 3 цикла подряд - тревога Вике через бота (tg_loop_guard.py, причина loop-<шаг>), шаг снова прошел - тревога снята.
+  # Раньше сбой оставался строкой "rc=" в этом логе: проверка почты падала больше суток, и никто не знал.
+  # В --ran шаги, которые были в этом цикле. Окна те же, что в двух if выше: поменяешь окно там - поправь и здесь.
+  ran=voice
+  if [ "$dow" -le 5 ] && [ "$hh" -ge 9 ] && [ "$hh" -lt 20 ]; then ran="$ran poll mail rushes"; fi
+  if [ "$dow" -le 5 ] && [ "$hh" -ge 20 ] && [ "$hh" -lt 23 ]; then ran="$ran kam_meetings"; fi
+  timeout 60 "$PY" tg_loop_guard.py --ran "$ran" >/dev/null 2>>logs/poll_loop.log || echo "$(date '+%F %T') guard rc=$?" >> logs/poll_loop.log
 done

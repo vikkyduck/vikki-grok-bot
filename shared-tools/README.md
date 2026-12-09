@@ -51,6 +51,10 @@ Telegram, чтение через бота @eva_reader_bot (tg_bot.py: чтен�
   Rushes: публичные share-ссылки из state/rushes_links.json, без логина и без rushes.env. Курсор state/cursors/rushes.json (id комментариев).
   Добавить видео: одна строка в массив rushes_links.json, например {"title": "Название ролика", "url": "https://rushes.su/s/ТОКЕН"}.
   Первая проверка новой ссылки только запоминает уже существующие комментарии и не будит. Ручной прогон: ./pyenv/bin/python tg_rushes_poll.py once [--dry-run] [--force].
+  Почта по IMAP выключена 09.12.2026: с 08.12 прокси Grok обрывает IMAP. tg_mail_poll.py пишет в лог "mail: OFF" и выходит, health_check.sh показывает "mail: OFF".
+  Письма приходят пересылкой из Яндекса на адрес ботов в Grok и сами запускают рутину Ники. Включить IMAP снова: файл state/mail_watch.on.
+  Тревога: шаг цикла упал 3 цикла подряд - tg_loop_guard.py пишет Вике через бота (alert-owner, причина loop-<шаг>), шаг прошел - тревога снята.
+  Счетчики и место в логе: state/loop_guard.json. Ручная проверка без записи: ./pyenv/bin/python tg_loop_guard.py --ran "voice poll mail rushes" --dry-run.
 
 КАМ-встречи (сквозной трек Ники, 02.12.2026, без ИИ):
   kam_meetings.py once [--date YYYY-MM-DD] [--dry-run] [--force] [--mark-sent]   встречи Вики на завтра (пт -> пн) из Яндекс Календаря через yandex_calendar.py (пароль из env, не печатается)

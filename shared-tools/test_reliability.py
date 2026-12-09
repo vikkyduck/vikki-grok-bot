@@ -365,6 +365,64 @@ def test_calendar_recurring_meetings():
     check("a reminder inside the event does not replace its fields", lastfri["description"] == "" and lastfri["summary"] == "Итоги месяца")
     check("Outlook time zone names are understood", outlook["start"].utcoffset() == timedelta(hours=3) and outlook["start"].hour == 12)
 
+def test_mail_poll_is_off_without_flag():
+    import tg_mail_poll as M
+    calls = []
+    saved = M.fetch
+    M.fetch = lambda: (calls.append(1), ([], "ok"))[1]   # в сеть тест не ходит
+    flag = os.path.join(T.STATE, M.MAIL_ON_FLAG)
+    a = SimpleNamespace(force=True, dry_run=True, no_commit=True, test=False)
+    try:
+        with contextlib.redirect_stdout(io.StringIO()) as out_off:
+            rc_off = M.once(a)
+        os.makedirs(T.STATE, exist_ok=True)
+        open(flag, "w").close()
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc_on = M.once(a)
+    finally:
+        M.fetch = saved
+        if os.path.exists(flag):
+            os.remove(flag)
+    tail = open(P.POLL_LOG, encoding="utf-8").read().splitlines()[-2:]
+    check("mail poll without state/mail_watch.on: IMAP is not touched, 'mail: OFF' in the log",
+          rc_off == 0 and out_off.getvalue().startswith("OFF") and any(line.endswith("mail: OFF") for line in tail))
+    check("mail poll with state/mail_watch.on: IMAP is checked again", rc_on == 0 and calls == [1])
+
+def test_loop_guard_alerts_after_three_failed_cycles():
+    import tg_loop_guard as G
+    os.makedirs(T.LOGS, exist_ok=True)
+    def append(lines):
+        with open(P.POLL_LOG, "a", encoding="utf-8") as f:
+            for line in lines:
+                f.write(line + "\n")
+    def cycle(lines, ran=("voice", "poll", "mail", "rushes")):
+        append(lines)
+        return G.run(list(ran))
+    opened = lambda: T._read_json(T.OWNER_ALERT, {}).get("open", {})
+    steps = lambda: G.load()["steps"]
+    append(["2026-12-01 10:00:01 rushes rc=2"] * 5)
+    cycle([])
+    check("loop guard: the first run does not count old failures", steps() == {})
+    bad = "2026-12-04 12:00:01 rushes rc=2"
+    cycle([bad]); cycle([bad, bad])
+    check("loop guard: two failed cycles do not alert yet", steps()["rushes"]["count"] == 2 and "loop-rushes" not in opened())
+    ev = cycle([bad])
+    check("loop guard: the third failed cycle in a row alerts", "loop-rushes" in opened() and any(e.startswith("ALERT loop-rushes x3") for e in ev))
+    check("loop guard: the alert carries no log lines", "rc=" not in opened()["loop-rushes"]["detail"] and "tg_rushes_poll.py" in opened()["loop-rushes"]["detail"])
+    ev = cycle(["2026-12-04 13:00:00 cycle: NONE"])
+    check("loop guard: a good cycle clears the alert and the counter", "loop-rushes" not in opened() and "rushes" not in steps() and "cleared loop-rushes" in ev)
+    eve = "2026-12-04 20:00:02 kam_meetings rc=2"
+    cycle([eve], ("voice", "kam_meetings")); cycle([eve], ("voice", "kam_meetings"))
+    cycle([], ("voice", "poll", "mail", "rushes"))   # утро: встреч в этом цикле нет, их счетчик не трогаем
+    ev = cycle([eve], ("voice", "kam_meetings"))
+    check("loop guard: a step outside its hours keeps its counter", any(e.startswith("ALERT loop-kam_meetings x3") for e in ev))
+    for _ in range(4):
+        cycle(["2026-12-04 21:00:00 voice rc=3", "2026-12-04 21:00:05 poll rc=3"])
+    check("loop guard: codes the step reports itself are not counted", "voice" not in steps() and "poll" not in steps())
+    open(P.POLL_LOG, "w").close()
+    cycle(["2026-12-04 22:00:00 mail rc=2"])
+    check("loop guard: a recreated log is read from the start", steps().get("mail", {}).get("count") == 1)
+
 if __name__ == "__main__":
     try:
         test_offset_stops_on_store_error()
@@ -387,6 +445,8 @@ if __name__ == "__main__":
         test_alert_can_be_cleared()
         test_voice_without_package_keeps_queue()
         test_calendar_recurring_meetings()
+        test_mail_poll_is_off_without_flag()
+        test_loop_guard_alerts_after_three_failed_cycles()
     finally:
         shutil.rmtree(ROOT, ignore_errors=True)
     if fails:

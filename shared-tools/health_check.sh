@@ -17,7 +17,13 @@ check() {  # name lines command... : prints the command's last line (or first N 
 }
 
 if [ -x ./pyenv/bin/python ]; then echo "pyenv: OK"; else echo "pyenv: FAIL нет ./pyenv, запусти ./setup.sh"; rc=1; fi
-check mail last "$PY" yandex_mail.py health
+if [ -e state/mail_watch.on ]; then
+  check mail last "$PY" yandex_mail.py health
+else
+  # 09.12.2026: прокси Grok обрывает IMAP, проверка почты в цикле выключена (см. tg_mail_poll.py), письма приходят пересылкой.
+  # Сбоем бокса это не считается. Вернуть проверку: создать файл state/mail_watch.on
+  echo "mail: OFF (почта по IMAP выключена 09.12, письма приходят пересылкой на адрес ботов)"
+fi
 check calendar last "$PY" yandex_calendar.py health
 check telegram 6 "$PY" tg_bot.py health
 check voice last "$PY" -c "import faster_whisper; print('OK faster-whisper')"
