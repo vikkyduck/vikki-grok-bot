@@ -16,13 +16,20 @@ PY=./pyenv/bin/python; [ -x "$PY" ] || PY=python3
 date() { local rc=$?; command date "$@"; return "$rc"; }
 echo "$(date '+%F %T') poll loop start pid $$" >> logs/poll_loop.log
 date +%s > state/poll_loop.heartbeat   # сразу при старте, чтобы сторож не принял только что поднятый цикл за зависший
+# 10.12.2026: после разморозки ВМ будильник КАМ видит health FAIL и перезапускает обход, пока тот еще ждет пропущенную границу.
+# Новый обход ждал уже следующую границу, и проверка пропадала: 10.12 с 9:00 до 12:00 пропали 5 из 13. Теперь цикл, дошедший
+# до конца, пишет свою границу в state/poll_loop.cycle_done. Там граница раньше последней прошедшей или файла нет - первый цикл сразу.
+last_done=$(tr -cd '0-9' 2>/dev/null < state/poll_loop.cycle_done); [ -n "$last_done" ] || last_done=0
+catch_up=0; [ "$last_done" -lt $(( $(date +%s) / 900 * 900 )) ] && catch_up=1
 while true; do
   # ВМ бокса замораживается снапшотом, когда нет активности (02.12.2026: дыра 15:02-17:09). Длинный sleep тогда просыпается с опозданием на все время заморозки.
   # Поэтому ждем границу по настенным часам короткими шагами по 15 сек: после разморозки цикл стартует в течение ~15 сек, курсоры подберут все пропущенное.
   now=$(date +%s); next=$(( (now / 900 + 1) * 900 ))
+  if [ "$catch_up" = 1 ]; then next=$(( now / 900 * 900 )); fi   # догоняем последнюю прошедшую границу: цикл сразу, без ожидания
   while [ "$(date +%s)" -lt "$next" ]; do sleep 15 9>&-; done
   late=$(( $(date +%s) - next ))
-  [ "$late" -gt 120 ] && echo "$(date '+%F %T') WAKE-LATE: цикл ${late} сек позже границы (ВМ была заморожена), выполняю сразу, сообщения подберутся курсорами" >> logs/poll_loop.log
+  if [ "$catch_up" = 1 ]; then catch_up=0; echo "$(date '+%F %T') CATCH-UP: цикл последней границы (${late} сек назад) не был выполнен до конца, выполняю сразу после запуска" >> logs/poll_loop.log
+  elif [ "$late" -gt 120 ]; then echo "$(date '+%F %T') WAKE-LATE: цикл ${late} сек позже границы (ВМ была заморожена), выполняю сразу, сообщения подберутся курсорами" >> logs/poll_loop.log; fi
   date +%s > state/poll_loop.heartbeat   # метка жизни цикла (health: свежесть файла, в рабочие часы не старше 20 мин)
   # расшифровка голосовых (локально, бесплатно) перед обходом, каждый цикл, нужна и вечером для сводки 21:00. Нет новых голосовых - выход за долю секунды
   timeout 330 "$PY" tg_voice.py once --budget 240 --max-audio 600 >/dev/null 2>>logs/voice.log || echo "$(date '+%F %T') voice rc=$?" >> logs/poll_loop.log
@@ -46,4 +53,5 @@ while true; do
   if [ "$dow" -le 5 ] && [ "$hh" -ge 9 ] && [ "$hh" -lt 20 ]; then ran="$ran poll mail rushes"; fi
   if [ "$dow" -le 5 ] && [ "$hh" -ge 20 ] && [ "$hh" -lt 23 ]; then ran="$ran kam_meetings"; fi
   timeout 60 "$PY" tg_loop_guard.py --ran "$ran" >/dev/null 2>>logs/poll_loop.log || echo "$(date '+%F %T') guard rc=$?" >> logs/poll_loop.log
+  echo "$next" > state/poll_loop.cycle_done   # 10.12.2026: цикл дошел до конца; по этой метке новый обход решает, догонять ли границу
 done

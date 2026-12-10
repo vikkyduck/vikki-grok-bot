@@ -53,6 +53,46 @@ def test_loop_logs_real_exit_code():
           len(wrap) == 1 and all(parsed) and [(m.group(1), m.group(2)) for m in parsed] == [("voice", "3"), ("mail", "124")])
     check("poll loop: date with TZ= still works through the wrapper", out[2:] == ["+0300"])
 
+def test_loop_catches_up_missed_boundary():
+    # 10.12.2026: будильник КАМ перезапускал обход сразу после разморозки бокса, и цикл пропущенной границы пропадал.
+    # Теперь новый обход догоняет границу, если ее цикл не дошел до конца (state/poll_loop.cycle_done). Настоящий bash
+    # и настоящий tg_poll_loop.sh, функциями подменены только шаги (python3), timeout, flock и sleep: первый же sleep
+    # останавливает обход. Функции, а не файлы-заглушки: временная папка может быть смонтирована без права запуска.
+    import subprocess, time
+    here = os.path.dirname(os.path.abspath(__file__))
+    stubs = ('timeout() { shift; "$@"; }; flock() { return 0; }; python3() { echo "$1" >> "$LOOP_CALLS"; }; '
+             'sleep() { echo sleep >> "$LOOP_CALLS"; kill -TERM $$; }; . "$0"')
+    def run(marker):
+        for _ in range(3):   # если во время прогона прошла граница 15 минут, прогон повторяется
+            d = tempfile.mkdtemp(dir=ROOT)
+            os.makedirs(os.path.join(d, "state"))
+            shutil.copy(os.path.join(here, "tg_poll_loop.sh"), d)
+            b = int(time.time()) // 900 * 900
+            if marker is not None:
+                with open(os.path.join(d, "state", "poll_loop.cycle_done"), "w") as f:
+                    f.write(marker(b))
+            try:
+                subprocess.run(["bash", "-c", stubs, os.path.join(d, "tg_poll_loop.sh")], capture_output=True, timeout=30,
+                               env=dict(os.environ, LOOP_CALLS=os.path.join(d, "calls")))
+            except subprocess.TimeoutExpired:
+                return None
+            if int(time.time()) // 900 * 900 == b:
+                break
+        read = lambda *p: open(os.path.join(d, *p), encoding="utf-8").read() if os.path.exists(os.path.join(d, *p)) else ""
+        return SimpleNamespace(boundary=b, calls=read("calls").split(), log=read("logs", "poll_loop.log"),
+                               done=read("state", "poll_loop.cycle_done").strip(), heartbeat=read("state", "poll_loop.heartbeat").strip())
+    def one_cycle_at_once(r):
+        # ровно один цикл сразу: голосовые первыми, сторож шагов последним, потом обход ушел ждать следующую границу
+        return (r is not None and r.calls[:1] == ["tg_voice.py"] and r.calls[-2:] == ["tg_loop_guard.py", "sleep"]
+                and r.calls.count("tg_voice.py") == 1 and "CATCH-UP" in r.log and "WAKE-LATE" not in r.log and r.done == str(r.boundary))
+    check("poll loop: the cycle of a boundary cut by a restart runs right after the start (CATCH-UP), once, then the loop waits",
+          one_cycle_at_once(run(lambda b: str(b - 900))))
+    check("poll loop: no marker (first start after the deploy) or a broken one - the loop also catches up",
+          one_cycle_at_once(run(None)) and one_cycle_at_once(run(lambda b: "garbage")))
+    r = run(lambda b: str(b))
+    check("poll loop: the last boundary is done - a restart waits for the next one without an extra cycle",
+          r is not None and r.calls == ["sleep"] and "CATCH-UP" not in r.log and r.done == str(r.boundary) and r.heartbeat.isdigit())
+
 def test_offset_stops_on_store_error():
     seen = []
     real = T.store_update
@@ -443,6 +483,7 @@ def test_loop_guard_alerts_after_three_failed_cycles():
 if __name__ == "__main__":
     try:
         test_loop_logs_real_exit_code()
+        test_loop_catches_up_missed_boundary()
         test_offset_stops_on_store_error()
         test_offset_none_when_first_fails()
         test_all_owners_polled()
